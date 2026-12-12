@@ -1,0 +1,32 @@
+name: Build EXE
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pyinstaller
+
+      - name: Build
+        run: >
+          pyinstaller --noconfirm --onedir --windowed
+          --add-data "clock_stopwatch_probe.ps1;."
+          --add-data "media_probe.ps1;."
+          --add-data "github_2fa_probe.ps1;."
+          "dynamic_island.py"
+
+      - name: Upload EXE package
+        uses: actions/upload-artifact@v4
+        with:
+          name: dynamic_island-windows
+          path: dist/
