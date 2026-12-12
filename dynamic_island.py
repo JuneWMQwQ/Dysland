@@ -1630,15 +1630,17 @@ def compute_info_height():
     return INFO_HEIGHT + (28 if cfg.get("show_net_speed") else 0)
 
 
-SET_CATS = (("basic", "基本设置"), ("2fa", "2FA"), ("plugins", "插件"))
+SET_CATS = (("basic", "基本设置"), ("2fa", "2FA"), ("plugins", "插件"), ("aicoder", "AI Coder"))
 
 
 def compute_settings_height():
     if set_cat == "basic":
-        return 220
+        return 240
     if set_cat == "2fa":
-        return 176
-    return 132 + min(len(plugins_rt), 5) * 28 + 60
+        return 240
+    if set_cat == "aicoder":
+        return 240
+    return max(240, 132 + min(len(plugins_rt), 5) * 28 + 60)
 
 
 def refresh_dims():
@@ -1923,6 +1925,12 @@ def draw_settings_content(g, ox, oy, ca):
                   _c(0xD1 * ca, 0xD1D1D6), 0)
         draw_text(g, "编辑", cx + R(150), oy + R(108), R(106), R(24), R(14),
                   _c(0x99 * ca, 0xA1A1A6), 2)
+        return
+
+    if set_cat == "aicoder":
+        draw_text(g, "AI Coder", cx + R(24), oy + R(64), R(180), R(24), R(14), _c(0xD1 * ca, 0xD1D1D6), 0)
+        draw_text(g, "功能开发中", cx + R(24), oy + R(108), R(260), R(24), R(13),
+                  _c(0x8C * ca, 0x9A9AA0), 0)
         return
 
     draw_text(g, "插件", cx + R(24), oy + R(64), R(120), R(20), R(13), _c(0x8C * ca, 0x9A9AA0), 0)
@@ -2692,7 +2700,7 @@ def on_click(lparam):
             if hit(lx, ly, L(co + 10, 102, 300, 36)):
                 open_seed_panel()
                 return
-        else:
+        elif set_cat == "plugins":
             if hit(lx, ly, L(co + 24, 88, 132, 30)):
                 if add_internet_plugin():
                     apply_config_change()
