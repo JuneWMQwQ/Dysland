@@ -4,4 +4,5 @@ dist/
 *.spec
 out.log
 output/
+building/
 config.json
