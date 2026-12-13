@@ -483,6 +483,8 @@ ai_state = {
 }
 _ai_stop = threading.Event()
 _ai_thread = None
+_ai_history = []         # 已完成的对话轮次(仅 user/assistant 文本)
+_AI_HISTORY_MAX_CHARS = 8000
 _ai_layout_key = None
 _BAR_STATES = ("bar_open", "bar_show", "bar_close",
                "bar_norm", "bar_pull", "info_to_bar", "bar_refit")
@@ -1226,13 +1228,23 @@ def _ai_chat(messages):
     return content, [calls[k] for k in sorted(calls)]
 
 
+def _ai_remember(prompt, answer):
+    """记录一轮完成的对话,供后续请求携带上下文。"""
+    _ai_history.append({"role": "user", "content": prompt})
+    _ai_history.append({"role": "assistant", "content": answer})
+    total = sum(len(m["content"]) for m in _ai_history)
+    while len(_ai_history) > 2 and total > _AI_HISTORY_MAX_CHARS:
+        total -= len(_ai_history[0]["content"]) + len(_ai_history[1]["content"])
+        del _ai_history[:2]
+
+
 def _ai_worker(prompt):
     ai_log("你: " + prompt)
     wd = _ai_workdir() or os.getcwd()
-    messages = [
-        {"role": "system", "content": AI_SYSTEM.format(wd=wd)},
-        {"role": "user", "content": prompt},
-    ]
+    messages = [{"role": "system", "content": AI_SYSTEM.format(wd=wd)}]
+    messages.extend(_ai_history)
+    messages.append({"role": "user", "content": prompt})
+    answer = ""
     try:
         for _ in range(AI_MAX_STEPS):
             if _ai_stop.is_set():
@@ -1243,6 +1255,7 @@ def _ai_worker(prompt):
                 text = (content or "").strip()
                 if text:
                     ai_log("AI: " + text)
+                    answer = text
                 break
             asst = {"role": "assistant", "content": content or "", "tool_calls": [
                 {"id": c["id"] or ("call_%d" % i), "type": "function",
@@ -1271,6 +1284,8 @@ def _ai_worker(prompt):
                 break
         else:
             ai_log("AI: 已达到最大步骤数,任务中断")
+        if answer and not _ai_stop.is_set():
+            _ai_remember(prompt, answer)
     except Exception as e:
         ai_log("错误: %s" % e)
     finally:
