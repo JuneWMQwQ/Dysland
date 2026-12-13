@@ -988,6 +988,8 @@ AI_SYSTEM = (
     "你是运行在 Windows 灵动岛里的编码助手,工作目录是 {wd}。"
     "需要查看或修改文件时必须调用工具,不要凭空猜测文件内容。"
     "修改文件前先用 read_file 读原文件;相对路径都相对于工作目录。"
+    "工具参数严格使用 schema 里的字段名(path/content/command 等);"
+    "工具报错时按错误信息修正参数重试,不要臆测权限问题。"
     "需要用户确认或补充信息时调用 ask_user。回复用中文,简洁。"
 )
 
@@ -1042,27 +1044,148 @@ _TC_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 _AI_TEXT_TOOL_HINT = (
     "\n\n当前接口不支持 tools 参数。需要调用工具时,"
     "请只输出 <tool_call>{\"name\": \"工具名\", \"arguments\": {...}}</tool_call>,"
-    "不要输出其他内容。可用工具: " + ", ".join(sorted(_AI_TOOL_NAMES)) + "。")
+    "不要输出其他内容。参数: read_file{path,start_line,end_line} "
+    "list_dir{path} write_file{path,content} "
+    "edit_file{path,old_string,new_string,replace_all} "
+    "mkdir{path} shell{command,timeout} ask_user{question}。")
+
+
+_AI_ARG_KEY_NAMES = (
+    "path", "content", "contents", "text", "data", "file_path", "filepath",
+    "filename", "file_name", "file", "target", "old_string", "old_str",
+    "old", "search", "new_string", "new_str", "new", "replace", "command",
+    "cmd", "shell_command", "start_line", "start", "offset", "end_line",
+    "end", "limit", "question", "query", "prompt", "timeout", "replace_all",
+    "name", "arguments", "args", "parameters", "tool")
+_LEN_KEY_RE = re.compile(r'"(' + "|".join(_AI_ARG_KEY_NAMES) + r')"\s*:\s*')
+
+
+def _json_unescape(v):
+    out = []
+    i = 0
+    mapping = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "/": "/",
+               "b": "\b", "f": "\f"}
+    while i < len(v):
+        c = v[i]
+        if c == "\\" and i + 1 < len(v):
+            n = v[i + 1]
+            if n in mapping:
+                out.append(mapping[n])
+                i += 2
+                continue
+            if n == "u" and i + 6 <= len(v):
+                try:
+                    out.append(chr(int(v[i + 2:i + 6], 16)))
+                    i += 6
+                    continue
+                except ValueError:
+                    pass
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _lenient_object(s):
+    """模型常输出内嵌引号未转义的 JSON(如 <html lang="en">),按已知参数名切段抢救。"""
+    keys = list(_LEN_KEY_RE.finditer(s))
+    if not keys:
+        return {}
+    out = {}
+    for i, m in enumerate(keys):
+        name = m.group(1)
+        vstart = m.end()
+        vend = keys[i + 1].start() if i + 1 < len(keys) else len(s)
+        seg = s[vstart:vend].rstrip()
+        seg = re.sub(r'[},\s]+$', "", seg).strip()
+        if not seg:
+            continue
+        if seg.startswith('"'):
+            body = seg[1:]
+            if body.endswith('"'):
+                body = body[:-1]
+            out[name] = _json_unescape(body)
+        elif seg.startswith("{"):
+            out[name] = _parse_tool_args(seg) or seg
+        else:
+            try:
+                out[name] = json.loads(seg, strict=False)
+            except ValueError:
+                out[name] = seg
+    return out
 
 
 def _tc_object(raw):
     try:
         obj = json.loads(raw)
     except ValueError:
-        return None
+        obj = _lenient_object(raw)
     if not isinstance(obj, dict):
         return None
     name = obj.get("name") or obj.get("tool") or ""
     args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
     if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except ValueError:
-            return None
+        if args.strip() in ("", "{}"):
+            args = {}
+        else:
+            args = _parse_tool_args(args)
+            if not args:
+                return None
     if name in _AI_TOOL_NAMES and isinstance(args, dict):
         return {"id": "", "name": name,
                 "arguments": json.dumps(args, ensure_ascii=False)}
     return None
+
+
+def _parse_tool_args(raw):
+    """宽容解析工具参数:模型常在字符串里放裸换行,或重复拼接多段 JSON。"""
+    if isinstance(raw, dict):
+        return raw
+    s = raw or ""
+    try:
+        v = json.loads(s, strict=False)
+        if isinstance(v, dict):
+            return v
+    except ValueError:
+        pass
+    start = s.find("{")
+    if start >= 0:
+        depth = 0
+        instr = False
+        esc = False
+        for i in range(start, len(s)):
+            ch = s[i]
+            if instr:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    instr = False
+            elif ch == '"':
+                instr = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        v = json.loads(s[start:i + 1], strict=False)
+                        if isinstance(v, dict):
+                            return v
+                    except ValueError:
+                        pass
+                    break
+    obj = _lenient_object(s)
+    if obj:
+        return obj
+    return {}
+
+
+def _strip_tool_junk(text):
+    """去掉结构化调用伴随的 `}`、`</tool_call>` 之类正文残渣。"""
+    t = _TC_TEXT_RE.sub("", text or "")
+    t = re.sub(r"</?tool_call>", "", t).strip()
+    return "" if re.fullmatch(r"[}\],\s]*", t) else t
 
 
 def _parse_text_tool_calls(text):
@@ -1138,8 +1261,40 @@ def _ai_resolve(path):
     return q
 
 
+_AI_ARG_ALIASES = {
+    "path": ("path", "file_path", "filepath", "filename", "file_name", "file", "target"),
+    "content": ("content", "contents", "text", "data", "file_content"),
+    "old_string": ("old_string", "old_str", "old", "search"),
+    "new_string": ("new_string", "new_str", "new", "replace"),
+    "command": ("command", "cmd", "shell_command"),
+    "start_line": ("start_line", "start", "offset"),
+    "end_line": ("end_line", "end", "limit"),
+    "question": ("question", "query", "prompt"),
+}
+
+
+def _ai_norm_args(a):
+    """模型常把 path/content 等参数换成别的键名,这里统一归一化。"""
+    if not isinstance(a, dict):
+        return {}
+    out = dict(a)
+    for canon, keys in _AI_ARG_ALIASES.items():
+        if out.get(canon) not in (None, ""):
+            continue
+        for k in keys:
+            if isinstance(out.get(k), (str, int, float)) and str(out[k]).strip():
+                out[canon] = out[k]
+                break
+    if isinstance(out.get("content"), (dict, list)):
+        out["content"] = json.dumps(out["content"], ensure_ascii=False)
+    return out
+
+
 def _ai_run_tool(name, a):
+    a = _ai_norm_args(a)
     if name == "read_file":
+        if not (a.get("path") or "").strip():
+            raise ValueError("read_file 缺少 path 参数")
         p = _ai_resolve(a.get("path", ""))
         if not os.path.isfile(p):
             raise ValueError("文件不存在: %s" % a.get("path"))
@@ -1156,12 +1311,18 @@ def _ai_run_tool(name, a):
             items.append(n + ("/" if os.path.isdir(os.path.join(p, n)) else ""))
         return "\n".join(items) or "(空目录)"
     if name == "write_file":
+        if not (a.get("path") or "").strip():
+            raise ValueError("write_file 缺少 path 参数")
         p = _ai_resolve(a.get("path", ""))
+        if os.path.isdir(p):
+            raise ValueError("path 是目录,请带上文件名: %s" % a.get("path"))
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w", encoding="utf-8", newline="\n") as f:
             f.write(a.get("content") or "")
         return "已写入 %d 字节" % len((a.get("content") or "").encode("utf-8"))
     if name == "edit_file":
+        if not (a.get("path") or "").strip():
+            raise ValueError("edit_file 缺少 path 参数")
         p = _ai_resolve(a.get("path", ""))
         old = a.get("old_string") or ""
         new = a.get("new_string") or ""
@@ -1177,6 +1338,8 @@ def _ai_run_tool(name, a):
             f.write(text)
         return "已替换 %d 处" % (cnt if a.get("replace_all") else 1)
     if name == "mkdir":
+        if not (a.get("path") or "").strip():
+            raise ValueError("mkdir 缺少 path 参数")
         p = _ai_resolve(a.get("path", ""))
         os.makedirs(p, exist_ok=True)
         return "已创建目录"
@@ -1304,15 +1467,16 @@ def _ai_chat(messages):
                         else:
                             merged = ent["arguments"] + arg
                             try:
-                                json.loads(merged)
+                                json.loads(merged, strict=False)
                                 ent["arguments"] = merged
                             except ValueError:
-                                # 有的提供方每个分片都重发完整参数
+                                # 有的提供方每个分片都重发完整参数;
+                                # 注意 ":"、"." 这类片段本身也是合法 JSON 标量,不能当完整参数
                                 try:
-                                    json.loads(arg)
-                                    ent["arguments"] = arg
+                                    v = json.loads(arg, strict=False)
                                 except ValueError:
-                                    ent["arguments"] = merged
+                                    v = None
+                                ent["arguments"] = arg if isinstance(v, dict) else merged
                     if ent["name"] and ai_state["mode"] != "tool":
                         _ai_set("tool", "正在调用 %s 工具" % ent["name"])
     return content, [calls[k] for k in sorted(calls)]
@@ -1344,14 +1508,21 @@ def _ai_worker(prompt):
             if not calls:
                 text, calls = _parse_text_tool_calls(content or "")
                 if not calls:
-                    text = (content or "").strip()
+                    text = _strip_tool_junk(content or "")
                     if text:
                         ai_log("AI: " + text)
                         answer = text
                     break
                 content = text
-            elif content and "<tool_call>" in content:
-                content = _TC_TEXT_RE.sub("", content).strip()
+            else:
+                weak = any(not _parse_tool_args(c["arguments"] or "")
+                           for c in calls)
+                if weak and content and "<tool_call>" in content:
+                    text2, tcalls2 = _parse_text_tool_calls(content)
+                    if tcalls2:
+                        calls = tcalls2
+                        content = text2
+                content = _strip_tool_junk(content)
             tc_list = [{"id": c["id"] or ("call_%d" % i), "type": "function",
                         "function": {"name": c["name"],
                                      "arguments": c["arguments"] or "{}"}}
@@ -1365,7 +1536,8 @@ def _ai_worker(prompt):
                     shown = "".join(
                         "<tool_call>%s</tool_call>" % json.dumps(
                             {"name": t["function"]["name"],
-                             "arguments": json.loads(t["function"]["arguments"])},
+                             "arguments": _parse_tool_args(
+                                 t["function"]["arguments"])},
                             ensure_ascii=False)
                         for t in tc_list)
                 messages.append({"role": "assistant", "content": shown})
@@ -1377,14 +1549,12 @@ def _ai_worker(prompt):
                 name = c["function"]["name"]
                 _ai_set("tool", "正在调用 %s 工具" % name)
                 ai_log("→ %s" % name)
-                try:
-                    args = json.loads(c["function"]["arguments"] or "{}")
-                except ValueError:
-                    args = {}
+                args = _parse_tool_args(c["function"]["arguments"] or "{}")
                 try:
                     result = _ai_run_tool(name, args)
                 except Exception as e:
                     result = "错误: %s" % e
+                    ai_log("✗ %s: %s" % (name, e))
                 if _ai_tools_ok:
                     messages.append({"role": "tool", "tool_call_id": c["id"],
                                      "content": result})
