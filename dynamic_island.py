@@ -45,6 +45,7 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 import winreg
 import ctypes.wintypes as wt
@@ -485,6 +486,7 @@ _ai_stop = threading.Event()
 _ai_thread = None
 _ai_history = []         # 已完成的对话轮次(仅 user/assistant 文本)
 _AI_HISTORY_MAX_CHARS = 8000
+_ai_tools_ok = True      # 当前接口是否接受 tools 参数(不支持则走文本协议)
 _ai_layout_key = None
 _BAR_STATES = ("bar_open", "bar_show", "bar_close",
                "bar_norm", "bar_pull", "info_to_bar", "bar_refit")
@@ -1034,6 +1036,54 @@ AI_TOOLS = [
         }, "required": ["question"]}}},
 ]
 
+_AI_TOOL_NAMES = {t["function"]["name"] for t in AI_TOOLS}
+_TC_TEXT_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+_TC_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+_AI_TEXT_TOOL_HINT = (
+    "\n\n当前接口不支持 tools 参数。需要调用工具时,"
+    "请只输出 <tool_call>{\"name\": \"工具名\", \"arguments\": {...}}</tool_call>,"
+    "不要输出其他内容。可用工具: " + ", ".join(sorted(_AI_TOOL_NAMES)) + "。")
+
+
+def _tc_object(raw):
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    name = obj.get("name") or obj.get("tool") or ""
+    args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    if name in _AI_TOOL_NAMES and isinstance(args, dict):
+        return {"id": "", "name": name,
+                "arguments": json.dumps(args, ensure_ascii=False)}
+    return None
+
+
+def _parse_text_tool_calls(text):
+    """部分模型把工具调用当正文输出(XML/JSON 文本),抽取出来当真实调用。"""
+    text = text or ""
+    calls = []
+    for m in _TC_TEXT_RE.finditer(text):
+        c = _tc_object(m.group(1))
+        if c:
+            calls.append(c)
+    if calls:
+        text = _TC_TEXT_RE.sub("", text).strip()
+    for m in _TC_FENCE_RE.finditer(text):
+        c = _tc_object(m.group(1))
+        if c:
+            calls.append(c)
+    if calls:
+        text = _TC_FENCE_RE.sub(lambda m: "" if _tc_object(m.group(1)) else m.group(0),
+                                text).strip()
+    return text, calls
+
 
 def ai_api_key():
     enc = cfg.get("ai_api_key") or ""
@@ -1174,16 +1224,28 @@ def ai_submit_answer(text):
     return True
 
 
+def _tools_unsupported(body):
+    low = (body or "").lower()
+    return "tool" in low and any(w in low for w in
+                                 ("support", "unsupported", "invalid", "不支持"))
+
+
 def _ai_chat(messages):
+    global _ai_tools_ok
     key = ai_api_key()
+    msgs = list(messages)
     payload = {
         "model": cfg.get("ai_model") or "Qwen/Qwen2.5-7B-Instruct",
-        "messages": messages,
-        "tools": AI_TOOLS,
-        "tool_choice": "auto",
+        "messages": msgs,
         "temperature": 0.3,
         "stream": True,
     }
+    if _ai_tools_ok:
+        payload["tools"] = AI_TOOLS
+        payload["tool_choice"] = "auto"
+    elif len(msgs) > 1:
+        msgs[0] = {"role": "system",
+                   "content": (msgs[0].get("content") or "") + _AI_TEXT_TOOL_HINT}
     req = urllib.request.Request(
         AI_BASE_URL, json.dumps(payload).encode("utf-8"),
         {"Authorization": "Bearer " + key,
@@ -1191,7 +1253,19 @@ def _ai_chat(messages):
          "Accept": "text/event-stream"})
     content = ""
     calls = {}
-    with urllib.request.urlopen(req, timeout=180) as r:
+    try:
+        raw_stream = urllib.request.urlopen(req, timeout=180)
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            pass
+        if e.code == 400 and _ai_tools_ok and _tools_unsupported(body):
+            _ai_tools_ok = False
+            return _ai_chat(messages)
+        raise RuntimeError("HTTP %d %s" % (e.code, body))
+    with raw_stream as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
@@ -1219,10 +1293,26 @@ def _ai_chat(messages):
                     if tc.get("id"):
                         ent["id"] = tc["id"]
                     fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        ent["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        ent["arguments"] += fn["arguments"]
+                    if fn.get("name") and not ent["name"]:
+                        ent["name"] = fn["name"]
+                    arg = fn.get("arguments")
+                    if isinstance(arg, dict):
+                        arg = json.dumps(arg, ensure_ascii=False)
+                    if arg:
+                        if not ent["arguments"]:
+                            ent["arguments"] = arg
+                        else:
+                            merged = ent["arguments"] + arg
+                            try:
+                                json.loads(merged)
+                                ent["arguments"] = merged
+                            except ValueError:
+                                # 有的提供方每个分片都重发完整参数
+                                try:
+                                    json.loads(arg)
+                                    ent["arguments"] = arg
+                                except ValueError:
+                                    ent["arguments"] = merged
                     if ent["name"] and ai_state["mode"] != "tool":
                         _ai_set("tool", "正在调用 %s 工具" % ent["name"])
     return content, [calls[k] for k in sorted(calls)]
@@ -1252,18 +1342,35 @@ def _ai_worker(prompt):
             _ai_set("thinking", "正在思考")
             content, calls = _ai_chat(messages)
             if not calls:
-                text = (content or "").strip()
-                if text:
-                    ai_log("AI: " + text)
-                    answer = text
-                break
-            asst = {"role": "assistant", "content": content or "", "tool_calls": [
-                {"id": c["id"] or ("call_%d" % i), "type": "function",
-                 "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}}
-                for i, c in enumerate(calls)]}
-            messages.append(asst)
+                text, calls = _parse_text_tool_calls(content or "")
+                if not calls:
+                    text = (content or "").strip()
+                    if text:
+                        ai_log("AI: " + text)
+                        answer = text
+                    break
+                content = text
+            elif content and "<tool_call>" in content:
+                content = _TC_TEXT_RE.sub("", content).strip()
+            tc_list = [{"id": c["id"] or ("call_%d" % i), "type": "function",
+                        "function": {"name": c["name"],
+                                     "arguments": c["arguments"] or "{}"}}
+                       for i, c in enumerate(calls)]
+            if _ai_tools_ok:
+                messages.append({"role": "assistant", "content": content or "",
+                                 "tool_calls": tc_list})
+            else:
+                shown = (content or "").strip()
+                if not shown:
+                    shown = "".join(
+                        "<tool_call>%s</tool_call>" % json.dumps(
+                            {"name": t["function"]["name"],
+                             "arguments": json.loads(t["function"]["arguments"])},
+                            ensure_ascii=False)
+                        for t in tc_list)
+                messages.append({"role": "assistant", "content": shown})
             stopped = False
-            for c in asst["tool_calls"]:
+            for c in tc_list:
                 if _ai_stop.is_set():
                     stopped = True
                     break
@@ -1278,8 +1385,12 @@ def _ai_worker(prompt):
                     result = _ai_run_tool(name, args)
                 except Exception as e:
                     result = "错误: %s" % e
-                messages.append({"role": "tool", "tool_call_id": c["id"],
-                                 "content": result})
+                if _ai_tools_ok:
+                    messages.append({"role": "tool", "tool_call_id": c["id"],
+                                     "content": result})
+                else:
+                    messages.append({"role": "user",
+                                     "content": "工具 %s 返回:\n%s" % (name, result)})
             if stopped:
                 break
         else:
