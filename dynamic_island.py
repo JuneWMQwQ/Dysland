@@ -81,6 +81,8 @@ BAR_PULL_DUR = 0.3       # 标准长条 <-> 信息面板
 BAR_REFIT_DUR = 0.24     # 标准长条 -> 插件长条宽度(从面板返回)
 SEED_OPEN_DUR = 0.45     # 圆点 -> 种子输入面板
 SEED_CLOSE_DUR = 0.4     # 种子输入面板 -> 圆点
+AI_PANEL_HEIGHT = 330    # AI 面板(日志+输入框)高度
+AI_LOG_LINE = 16         # AI 日志行高(逻辑像素)
 
 ANIM_SPEEDS = (0.7, 1.0, 1.4)   # 动画速度倍率选项
 
@@ -95,6 +97,10 @@ DEFAULT_CONFIG = {
     "anim_scale": 1.0,
     "github_2fa": False,
     "github_2fa_seed": "",
+    "ai_coder": False,
+    "ai_api_key": "",
+    "ai_workdir": "",
+    "ai_model": "Qwen/Qwen2.5-7B-Instruct",
     "plugins": [],
 }
 
@@ -451,6 +457,33 @@ set_h_target = 280       # 设置面板目标高度(分类切换时平滑过渡)
 drag = None              # 拖动中:(按下时的屏幕坐标, 起始偏移)
 drag_moved = False       # 本次按下是否已经拖动
 drag_dirty = False       # 拖动后需要重绘
+info_h_target = INFO_HEIGHT  # 信息面板目标高度(设备像素,AI 面板切换时平滑过渡)
+
+ai_input = ""            # AI 面板输入框内容
+ai_answer = ""           # AI 提问的回答输入
+ai_focus = False         # 输入框是否处于输入状态
+ai_panel = False         # 当前信息面板是否显示 AI 面板(点 step1 打开)
+ai_q_auto_open = False   # 面板是否因提问自动弹出(回答后缩回)
+ai_dirty = False         # AI 后台线程有更新,需要重绘
+ai_blink = 0             # 光标闪烁相位
+input_popup = None       # AI 输入浮窗(原生 EDIT,支持中文输入法)
+answer_input_pending = False  # 面板就绪后自动打开回答输入框
+field_mode = "seed"      # 设置输入面板用途: seed / api_key / model
+field_mask = False       # 输入内容是否以圆点显示
+field_touched = False    # 本次输入面板是否被编辑过
+ai_state = {
+    "mode": "idle",      # idle / thinking / output / tool / question
+    "activity": "空闲",
+    "log": [],           # 面板日志行
+    "output": "",        # 正在流式输出的内容
+    "question": None,    # 待回答的问题
+    "answer": None,
+    "answer_event": None,
+    "done": False,       # 任务刚完成,待弹出「AI已完成」长条
+}
+_ai_stop = threading.Event()
+_ai_thread = None
+_ai_layout_key = None
 _BAR_STATES = ("bar_open", "bar_show", "bar_close",
                "bar_norm", "bar_pull", "info_to_bar", "bar_refit")
 
@@ -937,6 +970,419 @@ def get_clipboard_text():
             kernel32.GlobalUnlock(hmem)
     finally:
         user32.CloseClipboard()
+
+
+# ---------------- AI Coder ----------------
+#
+# 硅基流动(OpenAI 兼容)编码 Agent:在面板输入指令,后台线程带工具循环请求,
+# 工具全部限制在用户选择的工作目录内执行。
+
+AI_BASE_URL = (os.environ.get("AI_BASE_URL")
+               or "https://api.siliconflow.cn/v1/chat/completions")
+AI_MAX_STEPS = 12
+AI_SYSTEM = (
+    "你是运行在 Windows 灵动岛里的编码助手,工作目录是 {wd}。"
+    "需要查看或修改文件时必须调用工具,不要凭空猜测文件内容。"
+    "修改文件前先用 read_file 读原文件;相对路径都相对于工作目录。"
+    "需要用户确认或补充信息时调用 ask_user。回复用中文,简洁。"
+)
+
+AI_TOOLS = [
+    {"type": "function", "function": {
+        "name": "read_file", "description": "读取文本文件内容(带行号)",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "相对工作目录的路径"},
+            "start_line": {"type": "integer", "description": "起始行,从 1 开始"},
+            "end_line": {"type": "integer", "description": "结束行(含)"},
+        }, "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "list_dir", "description": "列出目录内容,目录名后带 /",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "相对路径,默认 ."},
+        }, "required": []}}},
+    {"type": "function", "function": {
+        "name": "write_file", "description": "写入文件(覆盖),自动创建父目录",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"},
+        }, "required": ["path", "content"]}}},
+    {"type": "function", "function": {
+        "name": "edit_file", "description": "把文件中的 old_string 替换为 new_string",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "old_string": {"type": "string"},
+            "new_string": {"type": "string"},
+            "replace_all": {"type": "boolean"},
+        }, "required": ["path", "old_string", "new_string"]}}},
+    {"type": "function", "function": {
+        "name": "mkdir", "description": "创建目录(递归)",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+        }, "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "shell", "description": "在工作目录运行 cmd 命令,返回 stdout/stderr 与退出码",
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string"},
+            "timeout": {"type": "integer", "description": "超时秒数,默认 60,最大 120"},
+        }, "required": ["command"]}}},
+    {"type": "function", "function": {
+        "name": "ask_user", "description": "向用户提问并等待回答(需要确认或补充信息时使用)",
+        "parameters": {"type": "object", "properties": {
+            "question": {"type": "string"},
+        }, "required": ["question"]}}},
+]
+
+
+def ai_api_key():
+    enc = cfg.get("ai_api_key") or ""
+    if not enc:
+        return ""
+    try:
+        raw = _dpapi(base64.b64decode(enc), False)
+        return raw.decode("utf-8", "replace") if raw else ""
+    except Exception:
+        return ""
+
+
+def set_ai_api_key(plain):
+    plain = (plain or "").strip()
+    enc = _dpapi(plain.encode("utf-8"), True) if plain else None
+    cfg["ai_api_key"] = base64.b64encode(enc).decode("ascii") if enc else ""
+
+
+def _ai_workdir():
+    wd = (cfg.get("ai_workdir") or "").strip()
+    return os.path.normpath(wd) if wd else ""
+
+
+def _ai_touch():
+    global ai_dirty
+    ai_dirty = True
+
+
+def _ai_set(mode, activity):
+    ai_state["mode"] = mode
+    ai_state["activity"] = activity
+    _ai_touch()
+
+
+def ai_log(text):
+    log = ai_state["log"]
+    log.append(text)
+    if len(log) > 60:
+        del log[:len(log) - 60]
+    _ai_touch()
+
+
+def _ai_resolve(path):
+    wd = _ai_workdir()
+    if not wd:
+        raise ValueError("请先在设置里选择工作目录")
+    p = path or "."
+    q = os.path.normpath(p if os.path.isabs(p) else os.path.join(wd, p))
+    ql, wl = os.path.normcase(q), os.path.normcase(wd)
+    if ql != wl and not ql.startswith(wl + os.sep):
+        raise ValueError("路径不在工作目录内: %s" % path)
+    return q
+
+
+def _ai_run_tool(name, a):
+    if name == "read_file":
+        p = _ai_resolve(a.get("path", ""))
+        if not os.path.isfile(p):
+            raise ValueError("文件不存在: %s" % a.get("path"))
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        s = max(1, int(a.get("start_line") or 1))
+        e = min(len(lines), int(a.get("end_line") or (s + 399)))
+        out = "".join("%5d  %s" % (i, lines[i - 1]) for i in range(s, e + 1))
+        return out[:20000] or "(空文件)"
+    if name == "list_dir":
+        p = _ai_resolve(a.get("path") or ".")
+        items = []
+        for n in sorted(os.listdir(p))[:200]:
+            items.append(n + ("/" if os.path.isdir(os.path.join(p, n)) else ""))
+        return "\n".join(items) or "(空目录)"
+    if name == "write_file":
+        p = _ai_resolve(a.get("path", ""))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="\n") as f:
+            f.write(a.get("content") or "")
+        return "已写入 %d 字节" % len((a.get("content") or "").encode("utf-8"))
+    if name == "edit_file":
+        p = _ai_resolve(a.get("path", ""))
+        old = a.get("old_string") or ""
+        new = a.get("new_string") or ""
+        if not old:
+            raise ValueError("old_string 不能为空")
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        if old not in text:
+            raise ValueError("文件里找不到 old_string")
+        cnt = text.count(old)
+        text = text.replace(old, new, -1 if a.get("replace_all") else 1)
+        with open(p, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        return "已替换 %d 处" % (cnt if a.get("replace_all") else 1)
+    if name == "mkdir":
+        p = _ai_resolve(a.get("path", ""))
+        os.makedirs(p, exist_ok=True)
+        return "已创建目录"
+    if name == "shell":
+        cmd = a.get("command") or ""
+        if not cmd.strip():
+            raise ValueError("command 不能为空")
+        wd = _ai_workdir()
+        t = min(120, max(1, int(a.get("timeout") or 60)))
+        r = subprocess.run(cmd, shell=True, cwd=wd, capture_output=True, timeout=t,
+                           creationflags=0x08000000)
+        out = ((r.stdout or b"").decode("utf-8", "replace")
+               + (r.stderr or b"").decode("utf-8", "replace"))
+        return (("exit=%d\n" % r.returncode) + out)[:20000] or "(无输出)"
+    if name == "ask_user":
+        return _ai_ask(a.get("question") or "")
+    raise ValueError("未知工具: %s" % name)
+
+
+def _ai_ask(question):
+    ev = threading.Event()
+    ai_state["question"] = question or "(问题为空)"
+    ai_state["answer"] = None
+    ai_state["answer_event"] = ev
+    _ai_set("question", "等待回答")
+    while not _ai_stop.is_set():
+        if ev.wait(0.2):
+            ans = ai_state.get("answer") or ""
+            ai_state["question"] = None
+            ai_state["answer_event"] = None
+            ai_state["output"] = ""
+            _ai_set("thinking", "正在思考")
+            return ans
+    ai_state["question"] = None
+    ai_state["answer_event"] = None
+    raise RuntimeError("已停止")
+
+
+def ai_submit_answer(text):
+    ev = ai_state.get("answer_event")
+    if ev is None or ai_state.get("question") is None:
+        return False
+    ai_state["answer"] = text
+    ev.set()
+    return True
+
+
+def _ai_chat(messages):
+    key = ai_api_key()
+    payload = {
+        "model": cfg.get("ai_model") or "Qwen/Qwen2.5-7B-Instruct",
+        "messages": messages,
+        "tools": AI_TOOLS,
+        "tool_choice": "auto",
+        "temperature": 0.3,
+        "stream": True,
+    }
+    req = urllib.request.Request(
+        AI_BASE_URL, json.dumps(payload).encode("utf-8"),
+        {"Authorization": "Bearer " + key,
+         "Content-Type": "application/json",
+         "Accept": "text/event-stream"})
+    content = ""
+    calls = {}
+    with urllib.request.urlopen(req, timeout=180) as r:
+        for raw in r:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+            except ValueError:
+                continue
+            if obj.get("error"):
+                raise RuntimeError(str(obj["error"]))
+            for ch in obj.get("choices") or []:
+                d = ch.get("delta") or {}
+                if d.get("content"):
+                    content += d["content"]
+                    ai_state["mode"] = "output"
+                    ai_state["activity"] = "正在输出"
+                    ai_state["output"] = content
+                    _ai_touch()
+                for tc in d.get("tool_calls") or []:
+                    ent = calls.setdefault(tc.get("index", 0),
+                                           {"id": "", "name": "", "arguments": ""})
+                    if tc.get("id"):
+                        ent["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        ent["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        ent["arguments"] += fn["arguments"]
+                    if ent["name"] and ai_state["mode"] != "tool":
+                        _ai_set("tool", "正在调用 %s 工具" % ent["name"])
+    return content, [calls[k] for k in sorted(calls)]
+
+
+def _ai_worker(prompt):
+    ai_log("你: " + prompt)
+    wd = _ai_workdir() or os.getcwd()
+    messages = [
+        {"role": "system", "content": AI_SYSTEM.format(wd=wd)},
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        for _ in range(AI_MAX_STEPS):
+            if _ai_stop.is_set():
+                break
+            _ai_set("thinking", "正在思考")
+            content, calls = _ai_chat(messages)
+            if not calls:
+                text = (content or "").strip()
+                if text:
+                    ai_log("AI: " + text)
+                break
+            asst = {"role": "assistant", "content": content or "", "tool_calls": [
+                {"id": c["id"] or ("call_%d" % i), "type": "function",
+                 "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}}
+                for i, c in enumerate(calls)]}
+            messages.append(asst)
+            stopped = False
+            for c in asst["tool_calls"]:
+                if _ai_stop.is_set():
+                    stopped = True
+                    break
+                name = c["function"]["name"]
+                _ai_set("tool", "正在调用 %s 工具" % name)
+                ai_log("→ %s" % name)
+                try:
+                    args = json.loads(c["function"]["arguments"] or "{}")
+                except ValueError:
+                    args = {}
+                try:
+                    result = _ai_run_tool(name, args)
+                except Exception as e:
+                    result = "错误: %s" % e
+                messages.append({"role": "tool", "tool_call_id": c["id"],
+                                 "content": result})
+            if stopped:
+                break
+        else:
+            ai_log("AI: 已达到最大步骤数,任务中断")
+    except Exception as e:
+        ai_log("错误: %s" % e)
+    finally:
+        ai_state["output"] = ""
+        if not _ai_stop.is_set():
+            _ai_set("idle", "空闲")
+            ai_state["done"] = True
+        _ai_touch()
+
+
+def start_ai_job(prompt):
+    global _ai_thread
+    ai_state["done"] = False
+    step_queue[:] = [it for it in step_queue if not it.get("ai_done")]
+    if bar_cur is not None and bar_cur.get("ai_done") \
+            and state in ("bar_open", "bar_show"):
+        bar_cur["time"] = 0.0
+    _ai_stop.clear()
+    _ai_thread = threading.Thread(target=_ai_worker, args=(prompt,), daemon=True)
+    _ai_thread.start()
+
+
+def stop_ai_job():
+    global ai_q_auto_open
+    if input_popup is not None:
+        close_text_input(commit=False)
+    _ai_stop.set()
+    ev = ai_state.get("answer_event")
+    if ev is not None:
+        ev.set()
+    ai_state["question"] = None
+    ai_state["answer_event"] = None
+    ai_state["output"] = ""
+    ai_state["mode"] = "idle"
+    ai_state["activity"] = "空闲"
+    ai_state["done"] = False
+    ai_q_auto_open = False
+    _ai_touch()
+
+
+def _ai_panel_layout():
+    return bool(cfg.get("ai_coder")) and (
+        ai_panel or ai_state["mode"] != "idle" or bool(ai_state["question"]))
+
+
+def choose_workdir():
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        path = filedialog.askdirectory(title="选择 AI 工作目录")
+        root.destroy()
+    except Exception:
+        return
+    if path:
+        cfg["ai_workdir"] = os.path.normpath(path)
+        apply_config_change()
+
+
+AI_BAR = {"cond": None, "steps": [], "prev": None, "loop": True,
+          "live": False, "ai": True}
+
+
+def _ai_bar_text():
+    st = ai_state
+    if st["question"]:
+        return "AI 工作中...", "等待回答"
+    if st["mode"] == "idle":
+        return "AI 空闲中...", "空闲"
+    return "AI 工作中...", st["activity"]
+
+
+def _tick_ai_bar(now_dt):
+    global bar_cur, bar_px_w, scene
+    live = bool(cfg.get("ai_coder")) and (
+        ai_state["mode"] != "idle" or bool(ai_state["question"]))
+    AI_BAR["live"] = live
+    if ai_state.get("done"):
+        ai_state["done"] = False
+        if cfg.get("ai_coder") and state != "info" and len(step_queue) < 10:
+            step_queue.append({"part1": "AI已完成...", "part2": "完成！",
+                               "time": 4.0, "ai_done": True})
+            _ai_touch()
+    ent = None
+    if bar_cur is not None and bar_cur.get("loop") is AI_BAR \
+            and (state in _BAR_STATES or bar_pending is bar_cur):
+        ent = bar_cur
+        ent["live"] = live
+    if not live:
+        step_queue[:] = [it for it in step_queue if it.get("loop") is not AI_BAR]
+        return ent is not None and ent is bar_cur and state in _BAR_STATES
+    p1, p2 = _ai_bar_text()
+    if ent is None:
+        for it in step_queue:
+            if it.get("loop") is AI_BAR:
+                ent = it
+                break
+    if ent is None:
+        step_queue.append({"loop": AI_BAR, "part1": p1, "part2": p2,
+                           "time": None, "live": True})
+        return False
+    if ent["part1"] != p1 or ent["part2"] != p2:
+        ent["part1"], ent["part2"] = p1, p2
+        if ent is bar_cur:
+            bar_px_w = _bar_width_for(p1, p2)
+            if state == "bar_show":
+                scene = ((scr_w - bar_px_w) // 2, margin_px, bar_px_w,
+                         bar_h_px, bar_h_px // 2, "bar", 1.0)
+        return True
+    return False
 
 
 # ---------------- Dysland 语言 ----------------
@@ -1427,6 +1873,8 @@ def _loop_bar_text(w, now_dt):
         return _media_bar_text()
     if w.get("gh2fa"):
         return _gh2fa_bar_text()
+    if w.get("ai"):
+        return _ai_bar_text()
     st = w["steps"][-1]
     return (_fmt_val(_eval_expr(st["part1"], now_dt)),
             _fmt_val(_eval_expr(st["part2"], now_dt)))
@@ -1563,8 +2011,10 @@ def tick_plugins(now_dt):
 
 
 def tick_live_bar(now_dt):
-    """2FA 状态/验证码,以及含 {stopwatch_*} 或内置媒体的长条,约每 30ms 刷新一次。"""
+    """2FA/AI 状态条,以及含 {stopwatch_*} 或内置媒体的长条,约每 30ms 刷新一次。"""
     changed = _tick_gh2fa(now_dt)
+    if _tick_ai_bar(now_dt):
+        changed = True
     return _tick_live_bar(now_dt) or changed
 
 
@@ -1627,7 +2077,13 @@ def system_dpi():
 
 
 def compute_info_height():
-    return INFO_HEIGHT + (28 if cfg.get("show_net_speed") else 0)
+    h = INFO_HEIGHT + (28 if cfg.get("show_net_speed") else 0)
+    if cfg.get("ai_coder"):
+        if _ai_panel_layout():
+            h = AI_PANEL_HEIGHT
+        else:
+            h += 48
+    return h
 
 
 SET_CATS = (("basic", "基本设置"), ("2fa", "2FA"), ("plugins", "插件"), ("aicoder", "AI Coder"))
@@ -1646,7 +2102,7 @@ def compute_settings_height():
 def refresh_dims():
     global dpi_f, scr_w, scr_h
     global dot_px, bar_w_px, bar_h_px, info_w_px, info_h_px, info_r_px
-    global set_w_px, set_h_px, set_r_px, margin_px, set_h_target
+    global set_w_px, set_h_px, set_r_px, margin_px, set_h_target, info_h_target
     global seed_w_px, seed_h_px, seed_r_px
     dpi_f = system_dpi() / 96.0
     scr_w = user32.GetSystemMetrics(SM_CXSCREEN)
@@ -1655,7 +2111,9 @@ def refresh_dims():
     bar_w_px = max(dot_px, round(BAR_WIDTH * dpi_f))
     bar_h_px = max(dot_px, round(BAR_HEIGHT * dpi_f))
     info_w_px = round(INFO_WIDTH * dpi_f)
-    info_h_px = round(compute_info_height() * dpi_f)
+    info_h_target = round(compute_info_height() * dpi_f)
+    if state != "info":
+        info_h_px = info_h_target
     info_r_px = round(INFO_RADIUS * dpi_f)
     set_w_px = round(SETTINGS_WIDTH * dpi_f)
     set_h_target = round(compute_settings_height() * dpi_f)
@@ -1853,6 +2311,10 @@ def draw_info_content(g, ox, oy, ca):
     def R(v):
         return round(v * f)
 
+    if cfg.get("ai_coder") and _ai_panel_layout():
+        draw_ai_panel(g, ox, oy, ca)
+        return
+
     bx, by = ox + R(204), oy + R(57)
     fill_round_rect(g, bx, by, R(72), R(26), R(13), _c(0x2A * ca, 0xFFFFFF))
     draw_text(g, "设置", bx, by, R(72), R(26), R(13), _c(0xE6 * ca, 0xFFFFFF), 1)
@@ -1872,6 +2334,137 @@ def draw_info_content(g, ox, oy, ca):
         draw_text(g, "↑ %s   ↓ %s" % (fmt_speed(net_up), fmt_speed(net_down)),
                   ox + R(80), oy + R(y), R(196), R(20), R(13), _c(0xD9 * ca, 0xE6E6EB), 2)
         y += 28
+
+    if cfg.get("ai_coder"):
+        _draw_ai_entry_row(g, ox, oy, ca, y)
+
+
+def _ai_wrap(text, px, maxw, max_lines=None):
+    lines, cur = [], ""
+    for ch in text:
+        if ch == "\n":
+            lines.append(cur)
+            cur = ""
+            continue
+        if cur and measure_text_px(cur + ch, px) > maxw:
+            lines.append(cur)
+            cur = ch
+        else:
+            cur += ch
+    if cur or not lines:
+        lines.append(cur)
+    if max_lines and len(lines) > max_lines:
+        lines = lines[:max_lines]
+        last = lines[-1]
+        while last and measure_text_px(last + "…", px) > maxw:
+            last = last[:-1]
+        lines[-1] = last + "…"
+    return lines
+
+
+def _draw_ai_textbox(g, ox, oy, ca, y, buf, placeholder, focused):
+    f = dpi_f
+
+    def R(v):
+        return round(v * f)
+
+    draw_glass_button(g, ox + R(12), oy + R(y), R(276), R(46), R(23), ca)
+    if input_popup is not None:
+        return
+    px = max(1, R(13))
+    tx = ox + R(26)
+    tw = R(276) - R(28)
+    if buf:
+        draw_text(g, buf, tx, oy + R(y), tw, R(46), px, _c(0xF2 * ca, 0xFFFFFF), 0)
+    else:
+        draw_text(g, placeholder, tx, oy + R(y), tw, R(46), px, _c(0xA6 * ca, 0x9C9CA3), 0)
+    if focused and ai_blink % 2 == 0:
+        shown = ""
+        for ch in buf:
+            if measure_text_px(shown + ch, px) > tw - R(4):
+                shown = shown[1:]
+            shown += ch
+        cx = tx + (measure_text_px(shown, px) if shown else 0)
+        fill_rect(g, cx + R(1), oy + R(y + 13), max(1, R(1.5)), R(20), _c(0xE6 * ca, 0xFFFFFF))
+
+
+def _draw_ai_dir_row(g, ox, oy, ca, y):
+    f = dpi_f
+
+    def R(v):
+        return round(v * f)
+
+    fill_round_rect(g, ox + R(12), oy + R(y), R(276), R(32), R(10), _c(0x24 * ca, 0xFFFFFF))
+    draw_text(g, "工作目录", ox + R(22), oy + R(y), R(70), R(32), R(12),
+              _c(0x8C * ca, 0x9A9AA0), 0)
+    wd = cfg.get("ai_workdir") or ""
+    name = os.path.basename(os.path.normpath(wd)) if wd else ""
+    label = (name or wd or "选择目录") + "  ▸"
+    draw_text(g, label, ox + R(92), oy + R(y), R(186), R(32), R(12),
+              _c(0xD1 * ca, 0xD1D1D6) if wd else _c(0x99 * ca, 0xFF9F0A), 2)
+
+
+def _draw_ai_entry_row(g, ox, oy, ca, y):
+    f = dpi_f
+
+    def R(v):
+        return round(v * f)
+
+    draw_glass_button(g, ox + R(12), oy + R(y + 2), R(276), R(38), R(19), ca)
+    draw_text(g, "进入 AI Coder", ox + R(28), oy + R(y + 2), R(200), R(38), R(13),
+              _c(0xE6 * ca, 0xF2F2F7), 0)
+    draw_text(g, "›", ox + R(12), oy + R(y + 2), R(262), R(38), R(15),
+              _c(0x8C * ca, 0x9A9AA0), 2)
+
+
+def draw_ai_panel(g, ox, oy, ca):
+    f = dpi_f
+
+    def R(v):
+        return round(v * f)
+
+    st = ai_state
+    q = st["question"]
+    idle = st["mode"] == "idle" and not q
+    dot_rgb = 0x32D74B if idle else 0xFF9F0A
+    fill_round_rect(g, ox + R(16), oy + R(20), R(8), R(8), R(4), _c(0xFF * ca, dot_rgb))
+    draw_text(g, "AI Coder", ox + R(30), oy + R(12), R(100), R(24), R(14),
+              _c(0xF2 * ca, 0xFFFFFF), 0)
+    status = "空闲" if idle else (st["activity"] or "")
+    draw_text(g, status, ox + R(110), oy + R(12), R(90), R(24), R(12),
+              _c(0x8C * ca, 0x9A9AA0), 2)
+    bx, by = ox + R(204), oy + R(12)
+    fill_round_rect(g, bx, by, R(72), R(24), R(12), _c(0x2A * ca, 0xFFFFFF))
+    draw_text(g, "设置", bx, by, R(72), R(24), R(12), _c(0xE6 * ca, 0xFFFFFF), 1)
+
+    px = max(1, R(12))
+    lh = max(1, R(AI_LOG_LINE))
+    bottom = 184 if q else (206 if idle else 240)
+    lines = []
+    for ent in st["log"][-30:]:
+        lines.extend(_ai_wrap(ent, px, R(276)))
+    if st["output"]:
+        lines.extend(_ai_wrap("AI: " + st["output"], px, R(276)))
+    cap = max(1, (bottom - R(40)) // lh)
+    lines = lines[-cap:]
+    ty = R(40) + (bottom - R(40) - len(lines) * lh)
+    for ln in lines:
+        draw_text(g, ln, ox + R(12), oy + ty, R(276), lh, px, _c(0xCC * ca, 0xE6E6EB), 0)
+        ty += lh
+
+    if q:
+        draw_text(g, "AI 提问", ox + R(14), oy + R(192), R(100), R(18), R(11),
+                  _c(0x99 * ca, 0xFF9F0A), 0)
+        for i, ln in enumerate(_ai_wrap(q, px, R(272), 2)):
+            draw_text(g, ln, ox + R(14), oy + R(210 + i * 16), R(272), R(16), px,
+                      _c(0xF2 * ca, 0xF2F2F7), 0)
+        _draw_ai_textbox(g, ox, oy, ca, 262, ai_answer, "输入回答,回车提交", ai_focus)
+    else:
+        if idle:
+            _draw_ai_dir_row(g, ox, oy, ca, 214)
+        _draw_ai_textbox(g, ox, oy, ca, 262, ai_input,
+                         "输入指令,回车发送" if idle else "输入指令",
+                         ai_focus)
 
 
 def draw_toggle(g, x, y, w, h, on, ca):
@@ -1928,9 +2521,24 @@ def draw_settings_content(g, ox, oy, ca):
         return
 
     if set_cat == "aicoder":
-        draw_text(g, "AI Coder", cx + R(24), oy + R(64), R(180), R(24), R(14), _c(0xD1 * ca, 0xD1D1D6), 0)
-        draw_text(g, "功能开发中", cx + R(24), oy + R(108), R(260), R(24), R(13),
-                  _c(0x8C * ca, 0x9A9AA0), 0)
+        draw_text(g, "AI Coder", cx + R(24), oy + R(64), R(150), R(24), R(14), _c(0xD1 * ca, 0xD1D1D6), 0)
+        draw_toggle(g, cx + R(252), oy + R(64), R(44), R(24), bool(cfg.get("ai_coder")), ca)
+
+        draw_text(g, "API Key", cx + R(24), oy + R(108), R(120), R(24), R(14),
+                  _c(0xD1 * ca, 0xD1D1D6), 0)
+        draw_text(g, "已设置" if cfg.get("ai_api_key") else "未设置", cx + R(150), oy + R(108),
+                  R(106), R(24), R(14), _c(0x99 * ca, 0xA1A1A6), 2)
+
+        draw_text(g, "模型", cx + R(24), oy + R(152), R(120), R(24), R(14),
+                  _c(0xD1 * ca, 0xD1D1D6), 0)
+        model = cfg.get("ai_model") or ""
+        while model and measure_text_px(model + "  ▸", R(12)) > R(240):
+            model = model[1:]
+        draw_text(g, (model + "  ▸") if model else "▸", cx + R(150), oy + R(152),
+                  R(106), R(24), R(12), _c(0x99 * ca, 0xA1A1A6), 2)
+
+        draw_text(g, "硅基流动 · OpenAI 兼容接口", cx, oy + R(192), R(296), R(18), R(11),
+                  _c(0x59 * ca, 0xFFFFFF), 1)
         return
 
     draw_text(g, "插件", cx + R(24), oy + R(64), R(120), R(20), R(13), _c(0x8C * ca, 0x9A9AA0), 0)
@@ -1953,23 +2561,41 @@ def draw_settings_content(g, ox, oy, ca):
               cx + R(16), oy + R(y + 24), R(288), R(16), R(11), _c(0x45 * ca, 0xFFFFFF), 1)
 
 
-SEED_BTN = (100, 134, 120, 38)   # 种子面板「确定」按钮(逻辑像素,相对面板左上角)
+FIELD_CANCEL_BTN = (56, 134, 96, 38)   # 设置输入面板「取消」(逻辑像素)
+FIELD_OK_BTN = (168, 134, 96, 38)      # 设置输入面板「确定」
 
 
 def draw_glass_button(g, x, y, w, h, r, ca):
-    """液态玻璃按钮:半透明底 + 上半部高光 + 亮边。"""
-    fill_round_rect(g, x, y, w, h, r, _c(0x2E * ca, 0xFFFFFF))
-    inset = round(w * 0.05)
-    for i in range(4):
-        top = y + round(h * (0.07 + 0.05 * i))
-        hh = round(h * (0.46 - 0.09 * i))
-        if hh > 0:
-            fill_round_rect(g, x + inset, top, w - 2 * inset, hh, r,
-                            _c(max(1, (0x1E - 5 * i)) * ca, 0xFFFFFF))
-    stroke_round_rect(g, x, y, w, h, r, _c(0x8A * ca, 0xFFFFFF), 1.0)
-    fill_round_rect(g, x + round(w * 0.14), y + max(1, round(h * 0.10)),
-                    round(w * 0.72), max(1, round(h * 0.05)), max(1, round(h * 0.025)),
-                    _c(0x66 * ca, 0xFFFFFF))
+    """液态玻璃:深色半透明底 + 柔和顶部高光 + 细腻亮边。"""
+    fill_round_rect(g, x, y, w, h, r, _c(0x1A * ca, 0xFFFFFF))
+    inset = max(1, round(w * 0.03))
+    hi_h = max(1, round(h * 0.34))
+    fill_round_rect(g, x + inset, y + max(1, round(h * 0.12)),
+                    max(1, w - 2 * inset), hi_h, max(1, round(hi_h * 0.5)),
+                    _c(0x0F * ca, 0xFFFFFF))
+    fill_round_rect(g, x + inset, y + h - max(2, round(h * 0.22)),
+                    max(1, w - 2 * inset), max(1, round(h * 0.14)),
+                    max(1, round(h * 0.07)), _c(0x0C * ca, 0x000000))
+    stroke_round_rect(g, x, y, w, h, r, _c(0x3A * ca, 0xFFFFFF), 1.0)
+    fill_round_rect(g, x + round(w * 0.12), y + max(1, round(h * 0.06)),
+                    round(w * 0.76), 1, max(1, round(h * 0.03)),
+                    _c(0x2E * ca, 0xFFFFFF))
+
+
+def _field_title():
+    if field_mode == "api_key":
+        return "硅基流动 API Key"
+    if field_mode == "model":
+        return "模型 ID"
+    return "请输入种子"
+
+
+def _field_hint():
+    if field_mode == "api_key":
+        return "已保存 · 输入新 Key 可替换" if ai_api_key() else "粘贴硅基流动 API Key"
+    if field_mode == "model":
+        return "例如 Qwen/Qwen2.5-7B-Instruct"
+    return ""
 
 
 def draw_seed_content(g, ox, oy, ca):
@@ -1978,26 +2604,39 @@ def draw_seed_content(g, ox, oy, ca):
     def R(v):
         return round(v * f)
 
-    draw_text(g, "请输入种子", ox, oy + R(16), R(320), R(24), R(16), _c(0xF2 * ca, 0xF2F2F7), 1)
+    draw_text(g, _field_title(), ox, oy + R(16), R(320), R(24), R(16),
+              _c(0xF2 * ca, 0xF2F2F7), 1)
 
-    bx, by, bw, bh = ox + R(24), oy + R(60), R(272), R(40)
-    fill_round_rect(g, bx, by, bw, bh, R(12), _c(0x30 * ca, 0xFFFFFF))
-    stroke_round_rect(g, bx, by, bw, bh, R(12), _c(0x66 * ca, 0xFFFFFF), 1.0)
+    bx, by, bw, bh = ox + R(24), oy + R(56), R(272), R(40)
+    fill_round_rect(g, bx, by, bw, bh, R(12), _c(0x24 * ca, 0xFFFFFF))
+    stroke_round_rect(g, bx, by, bw, bh, R(12), _c(0x3A * ca, 0xFFFFFF), 1.0)
     px = max(1, R(14))
-    if seed_buf:
-        draw_text(g, seed_buf, bx + R(12), by, bw - R(24), bh, px, _c(0xF2 * ca, 0xF2F2F7), 0)
+    shown = ("•" * len(seed_buf)) if field_mask else seed_buf
+    avail = bw - R(28)
+    if shown and measure_text_px(shown, px) > avail:
+        while shown and measure_text_px(shown, px) > avail:
+            shown = shown[1:]
+    if shown:
+        draw_text(g, shown, bx + R(12), by, bw - R(24), bh, px, _c(0xF2 * ca, 0xF2F2F7), 0)
     else:
-        draw_text(g, "Base32 种子", bx + R(12), by, bw - R(24), bh, px, _c(0x66 * ca, 0x8E8E93), 0)
+        ph = {"api_key": "粘贴 API Key", "model": "输入模型 ID"}.get(field_mode, "Base32 种子")
+        draw_text(g, ph, bx + R(12), by, bw - R(24), bh, px, _c(0xA6 * ca, 0x9C9CA3), 0)
     if seed_blink % 2 == 0:
-        cx = bx + R(12) + (measure_text_px(seed_buf, px) if seed_buf else 0)
+        cx = bx + R(12) + (measure_text_px(shown, px) if shown else 0)
         fill_rect(g, cx + R(1), by + R(10), max(1, R(1.5)), bh - R(20), _c(0xE6 * ca, 0xFFFFFF))
 
-    if seed_err:
-        draw_text(g, seed_err, ox, oy + R(106), R(320), R(18), R(11), _c(0xFF * ca, 0xFF6B6B), 1)
+    if field_mode == "seed" and seed_err:
+        draw_text(g, seed_err, ox, oy + R(104), R(320), R(18), R(11), _c(0xFF * ca, 0xFF6B6B), 1)
+    elif _field_hint():
+        draw_text(g, _field_hint(), ox, oy + R(104), R(320), R(18), R(11),
+                  _c(0x99 * ca, 0x9A9AA0), 1)
 
-    gx, gy, gw, gh = L(*SEED_BTN)
+    gx, gy, gw, gh = L(*FIELD_CANCEL_BTN)
     draw_glass_button(g, ox + gx, oy + gy, gw, gh, gh // 2, ca)
-    draw_text(g, "确定", ox + gx, oy + gy, gw, gh, R(14), _c(0xFF * ca, 0xFFFFFF), 1)
+    draw_text(g, "取消", ox + gx, oy + gy, gw, gh, R(13), _c(0xC7 * ca, 0xC7C7CC), 1)
+    gx, gy, gw, gh = L(*FIELD_OK_BTN)
+    draw_glass_button(g, ox + gx, oy + gy, gw, gh, gh // 2, ca)
+    draw_text(g, "确定", ox + gx, oy + gy, gw, gh, R(13), _c(0xFF * ca, 0xFFFFFF), 1)
 
 
 def draw_bar_content(g, ox, oy, w, h, ca):
@@ -2090,6 +2729,28 @@ def info_button_rect():
     return L(204, 57, 72, 26)
 
 
+def _ai_rows_top():
+    return 132 + (28 if cfg.get("show_net_speed") else 0)
+
+
+def _ai_input_rect():
+    if _ai_panel_layout():
+        return L(12, 262, 276, 46)
+    return None
+
+
+def _ai_dir_rect():
+    return L(12, 214, 276, 32)
+
+
+def _ai_entry_rect():
+    return L(12, _ai_rows_top() + 2, 276, 38)
+
+
+def _ai_settings_rect():
+    return L(204, 12, 72, 24)
+
+
 def close_rect():
     return L(16, 16, 20, 20)
 
@@ -2145,13 +2806,13 @@ def ask_multiline(title, prompt, initial):
     return result["v"]
 
 
-def ask_line(title, prompt, initial=""):
+def ask_line(title, prompt, initial="", show=None):
     root, tk = _tk_root(title)
     result = {"v": None}
     tk.Label(root, text=prompt, fg="#C7C7CC", bg="#111114",
              font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=14, pady=(12, 6))
     entry = tk.Entry(root, width=52, bg="#1C1C1E", fg="#F2F2F7", bd=0,
-                     insertbackground="#F2F2F7", font=("Consolas", 10))
+                     insertbackground="#F2F2F7", font=("Consolas", 10), show=show or "")
     entry.insert(0, initial)
     entry.pack(padx=14, ipady=5)
     entry.focus_set()
@@ -2306,6 +2967,7 @@ def update_scene(now, dt):
     global bar_cur, bar_px_w, bar_pending, bar_pending_left
     global seed_blink, after_dot
     global set_h_px, set_off_x, set_off_y
+    global info_h_px, info_h_target
 
     if state == "dot":
         return False
@@ -2432,6 +3094,11 @@ def update_scene(now, dt):
         return True
 
     if state == "info":
+        if info_h_px != info_h_target:
+            d = info_h_target - info_h_px
+            info_h_px = info_h_target if abs(d) <= 1 else round(info_h_px + d * min(1.0, dt * 16.0))
+            scene = info_scene()
+            return True
         return False
 
     if state == "shrink":
@@ -2622,6 +3289,7 @@ def busy():
 
 def on_click(lparam):
     global state, anim_t0, close_from, bar_pending, bar_pending_left, gh2fa_copied_until
+    global ai_panel, ai_focus, ai_dirty
     if state.startswith("bar"):
         # 插件长条播放中点击:记下剩余时长,转向标准长条再展开信息面板
         if state == "bar_show" and bar_cur is not None:
@@ -2650,13 +3318,40 @@ def on_click(lparam):
         anim_t0 = time.perf_counter()
     elif state == "info":
         now = time.perf_counter()
-        if hit(lx, ly, info_button_rect()):
+        if input_popup is not None:
+            close_text_input(commit=True)
+        if cfg.get("ai_coder") and _ai_panel_layout():
+            if hit(lx, ly, _ai_settings_rect()):
+                bar_pending = None
+                ai_panel = False
+                ai_focus = False
+                state = "shrink"
+                anim_t0 = now
+                return
+            if hit(lx, ly, _ai_input_rect()):
+                open_text_input("answer" if ai_state["question"] else "input")
+                return
+            if ai_state["mode"] == "idle" and not ai_state["question"] \
+                    and hit(lx, ly, _ai_dir_rect()):
+                choose_workdir()
+                return
+        elif cfg.get("ai_coder") and hit(lx, ly, _ai_entry_rect()):
+            ai_panel = True
+            ai_dirty = True
+            return
+        if not _ai_panel_layout() and hit(lx, ly, info_button_rect()):
             bar_pending = None
+            ai_panel = False
+            ai_focus = False
             state = "shrink"
         elif _bar_pending_ok():
+            ai_panel = False
+            ai_focus = False
             state = "info_to_bar"
         else:
             bar_pending = None
+            ai_panel = False
+            ai_focus = False
             state = "close"
         anim_t0 = now
     elif state == "settings":
@@ -2700,6 +3395,21 @@ def on_click(lparam):
             if hit(lx, ly, L(co + 10, 102, 300, 36)):
                 open_seed_panel()
                 return
+        elif set_cat == "aicoder":
+            if hit(lx, ly, L(co + 10, 58, 300, 36)):
+                cfg["ai_coder"] = not bool(cfg.get("ai_coder"))
+                if not cfg["ai_coder"]:
+                    stop_ai_job()
+                    ai_panel = False
+                    ai_focus = False
+                apply_config_change()
+                return
+            if hit(lx, ly, L(co + 10, 102, 300, 36)):
+                open_field_panel("api_key")
+                return
+            if hit(lx, ly, L(co + 10, 146, 300, 36)):
+                open_field_panel("model")
+                return
         elif set_cat == "plugins":
             if hit(lx, ly, L(co + 24, 88, 132, 30)):
                 if add_internet_plugin():
@@ -2715,8 +3425,10 @@ def on_click(lparam):
                         apply_config_change()
                     return
     elif state == "seed":
-        if hit(lx, ly, L(*SEED_BTN)):
+        if hit(lx, ly, L(*FIELD_OK_BTN)):
             finish_seed_panel(True)
+        elif hit(lx, ly, L(*FIELD_CANCEL_BTN)):
+            finish_seed_panel(False)
 
 
 # ---------------- 种子输入面板 ----------------
@@ -2765,10 +3477,23 @@ _key_ctrl = False
 _key_alt = False
 
 
-def open_seed_panel():
-    """设置面板点「编辑」:缩成圆点后原地展开种子输入面板。"""
+def open_field_panel(mode):
+    """设置面板输入项:缩成圆点后展开输入面板,确定/取消后再回到设置。"""
     global state, anim_t0, close_from, seed_buf, seed_err, after_dot
-    seed_buf = gh_seed().rstrip("=")
+    global field_mode, field_mask, field_touched, seed_dirty
+    field_mode = mode
+    field_touched = False
+    seed_dirty = True
+    if mode == "seed":
+        seed_buf = gh_seed().rstrip("=")
+        field_mask = False
+    elif mode == "api_key":
+        # 已保存的 Key 无法明文回显编辑,从空白开始;未编辑直接确定则保留原 Key
+        seed_buf = ""
+        field_mask = True
+    else:
+        seed_buf = cfg.get("ai_model") or ""
+        field_mask = False
     seed_err = ""
     after_dot = "seed"
     close_from = scene[:5]
@@ -2776,10 +3501,14 @@ def open_seed_panel():
     anim_t0 = time.perf_counter()
 
 
+def open_seed_panel():
+    open_field_panel("seed")
+
+
 def finish_seed_panel(ok):
-    """确定(Esc 取消):缩回圆点,再展开设置面板;确定时先校验并保存种子。"""
+    """确定(Esc 取消):缩回圆点,再展开设置面板。"""
     global state, anim_t0, seed_err, seed_dirty, after_dot
-    if ok:
+    if ok and field_mode == "seed":
         if not seed_buf.strip():
             seed_err = "种子不能为空"
             seed_dirty = True
@@ -2790,6 +3519,17 @@ def finish_seed_panel(ok):
             return
         set_gh_seed(seed_buf)
         apply_config_change()
+    elif ok and field_mode == "api_key":
+        if seed_buf.strip() or field_touched:
+            set_ai_api_key(seed_buf.strip())
+            save_config()
+            paint_scene()
+    elif ok and field_mode == "model":
+        v = seed_buf.strip()
+        if v:
+            cfg["ai_model"] = v
+            save_config()
+            paint_scene()
     uninstall_key_hook()
     after_dot = "settings"
     state = "seed_close"
@@ -2805,7 +3545,7 @@ def _vk_to_char(vk, scan):
 
 
 def _seed_key(vk, scan):
-    global seed_buf, seed_err, seed_dirty
+    global seed_buf, seed_err, seed_dirty, field_touched
     if vk == VK_ESCAPE:
         finish_seed_panel(False)
     elif vk == VK_RETURN:
@@ -2814,47 +3554,151 @@ def _seed_key(vk, scan):
         seed_buf = seed_buf[:-1]
         seed_err = ""
         seed_dirty = True
+        field_touched = True
     else:
         ch = _vk_to_char(vk, scan)
-        if ch and ch.isprintable() and len(seed_buf) < 64:
+        limit = 64 if field_mode == "seed" else (256 if field_mode == "api_key" else 100)
+        if ch and ch.isprintable() and len(seed_buf) < limit:
             seed_buf += ch
             seed_err = ""
             seed_dirty = True
+            field_touched = True
 
 
 def _seed_paste():
-    global seed_buf, seed_err, seed_dirty
+    global seed_buf, seed_err, seed_dirty, field_touched
     text = "".join(ch for ch in get_clipboard_text() if ch.isprintable())
     if not text:
         return
-    seed_buf = (seed_buf + text)[:64]
+    limit = 64 if field_mode == "seed" else (256 if field_mode == "api_key" else 100)
+    seed_buf = (seed_buf + text)[:limit]
     seed_err = ""
     seed_dirty = True
+    field_touched = True
+
+
+def _close_info_panel():
+    global state, anim_t0, bar_pending, ai_focus, ai_panel
+    if input_popup is not None:
+        close_text_input(commit=True)
+    now = time.perf_counter()
+    if _bar_pending_ok():
+        state = "info_to_bar"
+    else:
+        bar_pending = None
+        state = "close"
+    anim_t0 = now
+    ai_focus = False
+    ai_panel = False
+
+
+def _ai_submit():
+    global ai_input, ai_answer, ai_q_auto_open, ai_focus, ai_panel
+    st = ai_state
+    if st["question"]:
+        txt = ai_answer.strip()
+        if not txt:
+            return
+        ai_answer = ""
+        auto = ai_q_auto_open
+        ai_q_auto_open = False
+        if ai_submit_answer(txt):
+            if auto:
+                _close_info_panel()
+            else:
+                _ai_touch()
+        return
+    if st["mode"] != "idle":
+        return
+    txt = ai_input.strip()
+    if not txt:
+        return
+    if not ai_api_key():
+        ai_log("错误: 请先在设置 → AI Coder 里填写 API Key")
+        return
+    if not _ai_workdir():
+        ai_log("错误: 请先选择工作目录")
+        return
+    ai_input = ""
+    ai_panel = True
+    ai_focus = False
+    start_ai_job(txt)
+    _ai_touch()
+
+
+def _ai_key(vk, scan):
+    global ai_input, ai_answer, ai_focus
+    if vk == VK_ESCAPE:
+        _close_info_panel()
+        return
+    if vk == VK_RETURN:
+        _ai_submit()
+        return
+    if vk == VK_BACK:
+        if ai_state["question"]:
+            ai_answer = ai_answer[:-1]
+        else:
+            ai_input = ai_input[:-1]
+        _ai_touch()
+        return
+    ch = _vk_to_char(vk, scan)
+    if not ch or not ch.isprintable():
+        return
+    if ai_state["question"]:
+        if len(ai_answer) < 500:
+            ai_answer += ch
+    elif len(ai_input) < 2000:
+        ai_input += ch
+    _ai_touch()
+
+
+def _ai_paste():
+    global ai_input, ai_answer
+    text = "".join(ch for ch in get_clipboard_text() if ch.isprintable() or ch in "\n\t")
+    if not text:
+        return
+    if ai_state["question"]:
+        ai_answer = (ai_answer + text.replace("\n", " "))[:500]
+    else:
+        ai_input = (ai_input + text.replace("\n", " "))[:2000]
+    _ai_touch()
 
 
 def _key_hook(code, wparam, lparam):
     global _key_ctrl, _key_alt
-    if code >= 0 and state in ("seed_open", "seed"):
-        ks = ctypes.cast(lparam, ctypes.POINTER(_KbdLlHookStruct)).contents
-        vk = ks.vkCode
-        down = wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)
-        if vk in (VK_CONTROL, VK_LCONTROL, VK_RCONTROL):
-            _key_ctrl = down
-            return user32.CallNextHookEx(None, code, wparam, lparam)
-        if vk in (VK_MENU, VK_LMENU, VK_RMENU):
-            _key_alt = down
-            return user32.CallNextHookEx(None, code, wparam, lparam)
-        if vk == VK_V and _key_ctrl:
-            if down:
-                _seed_paste()
-            return 1
-        # 修饰键本身以及带 Ctrl/Alt 的组合键照常放行,这样还能切窗口、去浏览器复制种子
-        if vk in _PASS_KEYS or _key_ctrl or _key_alt:
-            return user32.CallNextHookEx(None, code, wparam, lparam)
+    if code < 0:
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+    if state in ("seed_open", "seed"):
+        target = "seed"
+    elif state == "info" and ai_focus and cfg.get("ai_coder"):
+        target = "ai"
+    else:
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+    ks = ctypes.cast(lparam, ctypes.POINTER(_KbdLlHookStruct)).contents
+    vk = ks.vkCode
+    down = wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)
+    if vk in (VK_CONTROL, VK_LCONTROL, VK_RCONTROL):
+        _key_ctrl = down
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+    if vk in (VK_MENU, VK_LMENU, VK_RMENU):
+        _key_alt = down
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+    if vk == VK_V and _key_ctrl:
         if down:
-            _seed_key(vk, ks.scanCode)
+            if target == "seed":
+                _seed_paste()
+            else:
+                _ai_paste()
         return 1
-    return user32.CallNextHookEx(None, code, wparam, lparam)
+    # 修饰键本身以及带 Ctrl/Alt 的组合键照常放行,这样还能切窗口、去浏览器复制文本
+    if vk in _PASS_KEYS or _key_ctrl or _key_alt:
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+    if down:
+        if target == "seed":
+            _seed_key(vk, ks.scanCode)
+        else:
+            _ai_key(vk, ks.scanCode)
+    return 1
 
 
 def install_key_hook():
@@ -2879,8 +3723,240 @@ def uninstall_key_hook():
     _key_hook_proc = None
 
 
+# ---------------- AI 原生输入浮窗(标准 EDIT,支持中文输入法) ----------------
+
+INPUT_CLASS = "QoderIslandInput"
+INPUT_EDIT_ID = 1
+GWLP_WNDPROC = -4
+WM_CHAR = 0x0102
+WM_SETTEXT = 0x000C
+WM_SETFONT = 0x0030
+WM_ERASEBKGND = 0x0014
+WM_KILLFOCUS = 0x0008
+WM_SETFOCUS = 0x0007
+WM_CTLCOLOREDIT = 0x0133
+EM_SETSEL = 0x00B1
+EM_SETLIMITTEXT = 0x00C5
+SW_SHOW = 5
+WS_CHILD = 0x40000000
+WS_VISIBLE = 0x10000000
+ES_LEFT = 0x0000
+ES_AUTOHSCROLL = 0x0080
+
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wt.HWND
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.SetForegroundWindow.restype = wt.BOOL
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+user32.AttachThreadInput.restype = wt.BOOL
+user32.SetFocus.argtypes = [wt.HWND]
+user32.SetFocus.restype = wt.HWND
+user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.SendMessageW.restype = LRESULT
+user32.SetWindowTextW.argtypes = [wt.HWND, wt.LPCWSTR]
+user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.CallWindowProcW.restype = LRESULT
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wt.DWORD
+gdi32.CreateSolidBrush.argtypes = [wt.DWORD]
+gdi32.CreateSolidBrush.restype = wt.HBRUSH
+gdi32.CreateFontW.argtypes = [ctypes.c_int] * 5 + [wt.DWORD] * 8 + [wt.LPCWSTR]
+gdi32.CreateFontW.restype = wt.HFONT
+gdi32.SetTextColor.argtypes = [wt.HDC, wt.DWORD]
+gdi32.SetTextColor.restype = wt.DWORD
+gdi32.SetBkColor.argtypes = [wt.HDC, wt.DWORD]
+gdi32.SetBkColor.restype = wt.DWORD
+gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
+gdi32.CreateRoundRectRgn.restype = wt.HRGN
+user32.SetWindowRgn.argtypes = [wt.HWND, wt.HRGN, wt.BOOL]
+user32.SetWindowRgn.restype = ctypes.c_int
+user32.GetFocus.argtypes = []
+user32.GetFocus.restype = wt.HWND
+user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.SetWindowPos.restype = wt.BOOL
+
+_INPUT_BG = 0x001A1818
+_input_class_done = False
+_input_class_brush = None
+
+
+def _popup_text(info):
+    n = user32.GetWindowTextLengthW(info["edit"])
+    buf = ctypes.create_unicode_buffer(n + 2)
+    user32.GetWindowTextW(info["edit"], buf, n + 1)
+    return buf.value or ""
+
+
+def close_text_input(commit=True):
+    global input_popup, ai_focus, ai_input, ai_answer
+    info = input_popup
+    if info is None:
+        return
+    txt = _popup_text(info) if commit else ""
+    input_popup = None
+    ai_focus = False
+    if commit:
+        if info["target"] == "answer":
+            ai_answer = txt[:500]
+        else:
+            ai_input = txt[:2000]
+    user32.DestroyWindow(info["frame"])
+    if info.get("font"):
+        gdi32.DeleteObject(info["font"])
+    if info.get("brush"):
+        gdi32.DeleteObject(info["brush"])
+
+
+def commit_text_input():
+    global input_popup, ai_focus, ai_input, ai_answer
+    info = input_popup
+    if info is None:
+        return
+    txt = _popup_text(info)
+    target = info["target"]
+    input_popup = None
+    ai_focus = False
+    if target == "answer":
+        ai_answer = txt[:500]
+    else:
+        ai_input = txt[:2000]
+    user32.DestroyWindow(info["frame"])
+    if info.get("font"):
+        gdi32.DeleteObject(info["font"])
+    if info.get("brush"):
+        gdi32.DeleteObject(info["brush"])
+    _ai_submit()
+
+
+def _input_edit_proc(h, msg, wp, lp):
+    info = input_popup
+    if info is not None:
+        if msg == WM_KEYDOWN:
+            if wp == VK_RETURN:
+                commit_text_input()
+                return 0
+            if wp == VK_ESCAPE:
+                close_text_input(commit=True)
+                return 0
+        elif msg == WM_CHAR and wp in (0x0D, 0x1B):
+            return 0
+        elif msg == WM_KILLFOCUS:
+            info["focus_lost_at"] = time.perf_counter()
+            return 0
+        elif msg == WM_SETFOCUS:
+            info["focus_lost_at"] = None
+            return 0
+        if info.get("old_proc"):
+            return user32.CallWindowProcW(info["old_proc"], h, msg, wp, lp)
+    return user32.DefWindowProcW(h, msg, wp, lp)
+
+
+_input_edit_proc_ref = WNDPROC(_input_edit_proc)
+
+
+def _input_frame_proc(h, msg, wp, lp):
+    if msg == WM_CTLCOLOREDIT and input_popup is not None:
+        gdi32.SetTextColor(ctypes.c_void_p(wp), 0x00F7F2F2)
+        gdi32.SetBkColor(ctypes.c_void_p(wp), _INPUT_BG)
+        return input_popup.get("brush") or 0
+    if msg == WM_ERASEBKGND:
+        return 1
+    return user32.DefWindowProcW(h, msg, wp, lp)
+
+
+_input_frame_proc_ref = WNDPROC(_input_frame_proc)
+
+
+def _ensure_input_class(hinst):
+    global _input_class_done, _input_class_brush
+    if _input_class_done:
+        return
+    _input_class_brush = gdi32.CreateSolidBrush(_INPUT_BG)
+    wc = WNDCLASSW()
+    wc.hInstance = hinst
+    wc.lpfnWndProc = _input_frame_proc_ref
+    wc.lpszClassName = INPUT_CLASS
+    wc.hbrBackground = _input_class_brush
+    user32.RegisterClassW(ctypes.byref(wc))
+    _input_class_done = True
+
+
+def open_text_input(target):
+    global input_popup, ai_focus
+    if input_popup is not None:
+        close_text_input(commit=True)
+    rect = _ai_input_rect()
+    if rect is None or state != "info":
+        return
+    uninstall_key_hook()
+    f = dpi_f
+    rx, ry, rw, rh = rect
+    inset = max(4, round(6 * f))
+    fx = scene[0] + rx + inset
+    fy = scene[1] + ry + inset
+    fw = max(20, rw - 2 * inset)
+    fh = max(16, rh - 2 * inset)
+    hinst = kernel32.GetModuleHandleW(None)
+    _ensure_input_class(hinst)
+    frame = user32.CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST, INPUT_CLASS, "", WS_POPUP,
+        fx, fy, fw, fh, hwnd, None, hinst, None)
+    if not frame:
+        return
+    hrgn = gdi32.CreateRoundRectRgn(0, 0, fw + 1, fh + 1, fh, fh)
+    if hrgn:
+        user32.SetWindowRgn(frame, hrgn, True)
+    padx = max(6, round(10 * f))
+    edit = user32.CreateWindowExW(
+        0, "EDIT", "", WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL,
+        padx, 0, max(10, fw - 2 * padx), fh, frame, INPUT_EDIT_ID, hinst, None)
+    if not edit:
+        user32.DestroyWindow(frame)
+        return
+    info = {"frame": frame, "edit": edit, "target": target,
+            "old_proc": None, "font": None, "focus_lost_at": None,
+            "brush": gdi32.CreateSolidBrush(_INPUT_BG)}
+    font = gdi32.CreateFontW(-round(15 * f), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0,
+                             "Microsoft YaHei UI")
+    if font:
+        info["font"] = font
+        user32.SendMessageW(edit, WM_SETFONT, font, 1)
+    text = ai_answer if target == "answer" else ai_input
+    user32.SendMessageW(edit, EM_SETLIMITTEXT, 500 if target == "answer" else 2000, 0)
+    if text:
+        user32.SetWindowTextW(edit, text)
+    setlong = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
+    setlong.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
+    setlong.restype = ctypes.c_void_p
+    info["old_proc"] = setlong(edit, GWLP_WNDPROC,
+                               ctypes.cast(_input_edit_proc_ref, ctypes.c_void_p))
+    input_popup = info
+    ai_focus = True
+    user32.ShowWindow(frame, SW_SHOW)
+    user32.SetWindowPos(frame, wt.HWND(-1), 0, 0, 0, 0,
+                        0x0002 | 0x0001 | 0x0010)  # SWP_NOMOVE|NOSIZE|NOACTIVATE
+    fg = user32.GetForegroundWindow()
+    tid_fg = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    tid_me = kernel32.GetCurrentThreadId()
+    attached = False
+    if tid_fg and tid_fg != tid_me:
+        attached = bool(user32.AttachThreadInput(tid_me, tid_fg, True))
+    user32.SetForegroundWindow(frame)
+    user32.SetFocus(edit)
+    if attached:
+        user32.AttachThreadInput(tid_me, tid_fg, False)
+    user32.SendMessageW(edit, EM_SETSEL, len(text), len(text))
+
+
 def wnd_proc(h, msg, wparam, lparam):
-    global visible, state, scene, drag, drag_moved, drag_dirty, set_off_x, set_off_y
+    global visible, state, scene, drag, drag_moved, drag_dirty, set_off_x, set_off_y, ai_focus
     if msg == WM_LBUTTONDOWN:
         if state == "settings":
             pt = POINT()
@@ -2922,6 +3998,10 @@ def wnd_proc(h, msg, wparam, lparam):
                 uninstall_key_hook()
                 state = "dot"
                 scene = dot_scene()
+            elif not visible and ai_focus:
+                if input_popup is not None:
+                    close_text_input(commit=True)
+                ai_focus = False
             user32.ShowWindow(h, SW_SHOWNOACTIVATE if visible else SW_HIDE)
         elif wparam == 2:
             user32.DestroyWindow(h)
@@ -2941,6 +4021,8 @@ wnd_proc_ref = WNDPROC(wnd_proc)
 
 def main():
     global hwnd, scene, cpu_disp, mem_disp, cfg, anim_scale, seed_dirty, drag_dirty
+    global state, anim_t0, bar_pending, bar_pending_left, ai_blink, ai_dirty
+    global ai_panel, ai_q_auto_open, _ai_layout_key, ai_focus, answer_input_pending
     cfg = load_config()
     cfg["auto_start"] = get_autostart() if cfg.get("auto_start") else cfg.get("auto_start", False)
     anim_scale = cfg.get("anim_scale", 1.0)
@@ -3012,6 +4094,59 @@ def main():
             if drag_dirty:
                 drag_dirty = False
                 dirty = True
+            layout_key = "%s|%d|%d|%d" % (
+                ai_state["mode"], 1 if ai_state["question"] else 0,
+                1 if ai_panel else 0, 1 if cfg.get("ai_coder") else 0)
+            if layout_key != _ai_layout_key:
+                _ai_layout_key = layout_key
+                refresh_dims()
+                dirty = True
+            if ai_state["question"] and input_popup is not None \
+                    and input_popup.get("target") != "answer":
+                close_text_input(commit=True)
+            if ai_state["question"] and not ai_q_auto_open \
+                    and input_popup is None and not answer_input_pending:
+                if state == "dot":
+                    ai_q_auto_open = True
+                    ai_panel = True
+                    answer_input_pending = True
+                    state = "open"
+                    anim_t0 = now
+                    dirty = True
+                elif state == "bar_show" and bar_cur is not None \
+                        and bar_cur.get("loop") is AI_BAR:
+                    ai_q_auto_open = True
+                    ai_panel = True
+                    answer_input_pending = True
+                    bar_pending = bar_cur
+                    bar_pending_left = None
+                    state = "bar_norm"
+                    anim_t0 = now
+                    dirty = True
+                elif state == "info":
+                    answer_input_pending = True
+                    dirty = True
+            if answer_input_pending and state == "info":
+                answer_input_pending = False
+                if input_popup is None:
+                    open_text_input("answer")
+            if input_popup is not None:
+                lost = input_popup.get("focus_lost_at")
+                if lost is not None and now - lost > 0.35 \
+                        and user32.GetFocus() != input_popup["edit"]:
+                    close_text_input(commit=True)
+                    dirty = True
+            if ai_focus and state == "info" and input_popup is None:
+                ph = int(now * 2.0)
+                if ph != ai_blink:
+                    ai_blink = ph
+                    dirty = True
+            if _key_hook_handle is not None and state not in ("seed_open", "seed") \
+                    and not ai_focus:
+                uninstall_key_hook()
+            if ai_dirty:
+                ai_dirty = False
+                dirty = True
             if state == "dot" and step_queue:
                 if start_bar(now):
                     dirty = True
@@ -3023,6 +4158,7 @@ def main():
                 paint_scene()
             time.sleep(0.004 if busy() else 0.01)
     finally:
+        stop_ai_job()
         stopwatch.stop()
         media.stop()
         github2fa.stop()
