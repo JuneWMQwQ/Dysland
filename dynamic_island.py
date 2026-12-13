@@ -3849,10 +3849,8 @@ def _input_edit_proc(h, msg, wp, lp):
             return 0
         elif msg == WM_KILLFOCUS:
             info["focus_lost_at"] = time.perf_counter()
-            return 0
         elif msg == WM_SETFOCUS:
             info["focus_lost_at"] = None
-            return 0
         if info.get("old_proc"):
             return user32.CallWindowProcW(info["old_proc"], h, msg, wp, lp)
     return user32.DefWindowProcW(h, msg, wp, lp)
