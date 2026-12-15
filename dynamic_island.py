@@ -19,6 +19,12 @@ Dysland 插件语言:
     step1 { part1 = ... part2 = ... time = 秒 }
                                  # 圆点 -> 长条,part1 居左 / part2 居右,显示 time 秒
                                  # 长条宽度 = max(part1, part2 文本宽度) * 2 + 圆点直径
+    step2 { long = 宽 high = 高 time = 秒 code { HTML } }
+                                 # 弹出 宽 x 高 的卡片,用内置轻量 HTML/CSS 渲染
+                                 # 强制白字黑底(颜色/背景属性会被忽略)
+                                 # 支持 {cpu} {memory} {net_up} {net_down}
+                                 # 与 {time_hour}/{time_minute}/{time_second} 等系统变量
+                                 # HTML 编写标准见 STD.MD
     loop 中 time 字段被忽略,条件变为假时长条收起;loop 中的文本每秒重新求值,
     time.xxx 实时更新。点击 loop 长条同样展开信息面板,面板收回后若条件仍成立
     则继续显示(可从面板进入设置删除插件)。
@@ -49,6 +55,7 @@ import urllib.error
 import urllib.request
 import winreg
 import ctypes.wintypes as wt
+from html.parser import HTMLParser
 
 # ---------------- 外观参数(逻辑像素,按系统 DPI 缩放) ----------------
 DOT_SIZE = 30            # 圆点直径
@@ -126,6 +133,20 @@ SAMPLE_PLUGIN = (
     "#     {\n"
     "#         part1 = \"半点\"\n"
     "#         part2 = time.hour + \":\" + time.minute + \":\" + time.second\n"
+    "#     }\n"
+    "# }\n"
+    "\n"
+    "# step2 用法:卡片内写 HTML(强制白字黑底,可用 {cpu} {memory} 等变量,标准见 STD.MD)\n"
+    "# loop when [true]\n"
+    "# {\n"
+    "#     step2\n"
+    "#     {\n"
+    "#         long = 180\n"
+    "#         high = 70\n"
+    "#         code\n"
+    "#         {\n"
+    "#             <div style=\"padding: 8px; font-size: 14px;\">CPU {cpu}% | 内存 {memory}%</div>\n"
+    "#         }\n"
     "#     }\n"
     "# }\n"
 )
@@ -441,6 +462,8 @@ _net_t = 0.0
 
 bar_cur = None
 bar_px_w = 0
+bar_px_h = 36
+bar_r_px = 18
 bar_hold_t0 = 0.0
 step_queue = []
 bar_pending = None       # 被信息面板打断的插件长条
@@ -704,11 +727,33 @@ class StopwatchMonitor(_ProbeMonitor):
 stopwatch = StopwatchMonitor()
 
 
-def subst_placeholders(text):
-    if "{stopwatch_" not in text:
+_SYSVAR_RE = re.compile(r"\{(cpu|memory|net_up|net_down|time_hour|time_minute|time_second)\}")
+
+
+def _sys_var_values(now_dt):
+    vals = {
+        "cpu": str(int(round(clamp01(cpu_pct) * 100))),
+        "memory": str(int(round(clamp01(mem_pct) * 100))),
+        "net_up": str(int(round(net_up))),
+        "net_down": str(int(round(net_down))),
+    }
+    if now_dt is not None:
+        vals["time_hour"] = "%02d" % now_dt.hour
+        vals["time_minute"] = "%02d" % now_dt.minute
+        vals["time_second"] = "%02d" % now_dt.second
+    return vals
+
+
+def subst_placeholders(text, now_dt=None):
+    if "{" not in text:
         return text
-    vals = dict(zip(("status", "h", "m", "s", "ms"), stopwatch.fields()))
-    return _STOPWATCH_RE.sub(lambda m: vals[m.group(1)], text)
+    if "{stopwatch_" in text:
+        vals = dict(zip(("status", "h", "m", "s", "ms"), stopwatch.fields()))
+        text = _STOPWATCH_RE.sub(lambda m: vals[m.group(1)], text)
+    if "{" in text:
+        vals = _sys_var_values(now_dt)
+        text = _SYSVAR_RE.sub(lambda m: vals[m.group(1)] if m.group(1) in vals else m.group(0), text)
+    return text
 
 
 # ---------------- 媒体播放监听 ----------------
@@ -1673,10 +1718,10 @@ def _tick_ai_bar(now_dt):
     if ent["part1"] != p1 or ent["part2"] != p2:
         ent["part1"], ent["part2"] = p1, p2
         if ent is bar_cur:
-            bar_px_w = _bar_width_for(p1, p2)
+            _sync_cur_bar_geom(ent)
             if state == "bar_show":
                 scene = ((scr_w - bar_px_w) // 2, margin_px, bar_px_w,
-                         bar_h_px, bar_h_px // 2, "bar", 1.0)
+                         bar_px_h, bar_r_px, "bar", 1.0)
         return True
     return False
 
@@ -1689,6 +1734,10 @@ def _tick_ai_bar(now_dt):
 #   when [条件] { ... }       条件成立时执行(条件为 C++ 风格表达式)
 #   step1 { part1 = ... part2 = ... time = 秒 }
 #                            圆点 -> 长条,part1 居左 / part2 居右,显示 time 秒
+#   step2 { long = 宽 high = 高 time = 秒 code { HTML } }
+#                            圆点位置弹出 宽 x 高 卡片,内置 HTML/CSS 渲染,强制白字黑底
+#                            代码中可使用 {cpu} {memory} {net_up} {net_down}
+#                            {time_hour} {time_minute} {time_second} 系统变量(见 STD.MD)
 # 变量: time.hour / time.minute / time.second,均为两位数字符串
 # 长条宽度 = max(文本宽度(part1), 文本宽度(part2)) * 2 + 圆点直径
 # 一份源码可以写多个插件,插件之间用独占一行的 --- 分隔
@@ -1882,7 +1931,7 @@ def _eval_expr(node, now_dt):
     if kind == "num":
         return node[1]
     if kind == "str":
-        return subst_placeholders(node[1])
+        return subst_placeholders(node[1], now_dt)
     if kind == "bool":
         return node[1]
     if kind == "time":
@@ -1994,7 +2043,7 @@ class _ProgParser:
 
     def _parse_step(self):
         self._expect("{")
-        st = {}
+        st = {"kind": "step1"}
         while True:
             self._skip()
             if self._eof():
@@ -2019,6 +2068,60 @@ class _ProgParser:
             st["time"] = ("num", 3.0)
         return st
 
+    def _raw_braces(self):
+        self._skip()
+        if self._eof() or self.s[self.i] != "{":
+            raise ValueError("缺少 '{'")
+        start = self.i + 1
+        depth = 1
+        j = start
+        while j < self.n:
+            c = self.s[j]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    raw = self.s[start:j]
+                    self.i = j + 1
+                    return raw
+            j += 1
+        raise ValueError("code 块未闭合")
+
+    def _parse_step2(self):
+        self._expect("{")
+        st = {"kind": "step2"}
+        code = None
+        while True:
+            self._skip()
+            if self._eof():
+                raise ValueError("step2 未闭合")
+            if self.s[self.i] == "}":
+                self.i += 1
+                break
+            key = self._word()
+            if key == "code":
+                code = self._raw_braces()
+                continue
+            self._skip()
+            if self._eof() or self.s[self.i] != "=":
+                raise ValueError("缺少 '='")
+            self.i += 1
+            line = self._rest_of_line().strip()
+            if key not in ("long", "high", "time"):
+                raise ValueError("step2 中未知字段: %s" % key)
+            st[key] = _ExprParser(line).parse()
+        if "long" not in st:
+            raise ValueError("step2 缺少 long")
+        if "high" not in st:
+            raise ValueError("step2 缺少 high")
+        if code is None:
+            raise ValueError("step2 缺少 code { ... }")
+        st["code"] = code
+        if "time" not in st:
+            st["time"] = ("num", 3.0)
+        return st
+
     def _parse_steps(self, label):
         self._expect("{")
         steps = []
@@ -2030,9 +2133,12 @@ class _ProgParser:
                 self.i += 1
                 break
             w = self._word()
-            if w != "step1":
+            if w == "step1":
+                steps.append(self._parse_step())
+            elif w == "step2":
+                steps.append(self._parse_step2())
+            else:
                 raise ValueError("%s 中未知指令: %s" % (label, w))
-            steps.append(self._parse_step())
         return steps
 
 
@@ -2069,17 +2175,19 @@ def parse_dysland(src):
             cond = p._expr_bracket()
             steps = p._parse_steps("loop")
             if not steps:
-                raise ValueError("loop 中缺少 step1")
+                raise ValueError("loop 中缺少 step1 或 step2")
             whens.append({"cond": cond, "steps": steps, "prev": None,
                           "loop": True, "live": False})
         elif w == "step1":
             whens.append({"cond": ("bool", True), "steps": [p._parse_step()], "prev": False})
+        elif w == "step2":
+            whens.append({"cond": ("bool", True), "steps": [p._parse_step2()], "prev": False})
         else:
             raise ValueError("未知指令: %s" % w)
     if not name:
         raise ValueError("缺少 name:")
     if not whens:
-        raise ValueError("缺少 step1 或 when 块")
+        raise ValueError("缺少 step1 / step2 或 when 块")
     return {"name": name, "whens": whens}
 
 
@@ -2164,16 +2272,9 @@ def delete_plugin_at(idx):
 
 
 def _loop_bar_text(w, now_dt):
-    """循环体每个 step1 依次求值,最后一个的内容用于长条显示(通常只写一个)。"""
-    if w.get("media"):
-        return _media_bar_text()
-    if w.get("gh2fa"):
-        return _gh2fa_bar_text()
-    if w.get("ai"):
-        return _ai_bar_text()
-    st = w["steps"][-1]
-    return (_fmt_val(_eval_expr(st["part1"], now_dt)),
-            _fmt_val(_eval_expr(st["part2"], now_dt)))
+    """循环体的文本内容;step2 卡片没有文本时返回空串。"""
+    pl = _loop_bar_payload(w, now_dt)
+    return pl.get("part1", ""), pl.get("part2", "")
 
 
 def _bar_width_for(p1, p2):
@@ -2183,9 +2284,1334 @@ def _bar_width_for(p1, p2):
     return int(min(scr_w - round(40 * dpi_f), max(dot_px * 2, tw * 2 + dot_px)))
 
 
+# ---------------- step2 HTML 渲染(强制白字黑底) ----------------
+
+_HTML_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input",
+              "link", "meta", "param", "source", "track", "wbr"}
+_HTML_BLOCK_TAGS = {
+    "html", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6",
+    "ul", "ol", "li", "section", "article", "header", "footer", "main",
+    "nav", "aside", "blockquote", "pre", "hr", "table", "thead", "tbody",
+    "tfoot", "tr", "td", "th", "form", "fieldset", "figure", "figcaption",
+    "center", "dl", "dt", "dd",
+}
+_HTML_HIDDEN_TAGS = {"style", "script", "head", "title", "meta", "link",
+                     "noscript", "template"}
+_HTML_BORDER_ALPHA = 0x66
+
+
+class _HtmlNode:
+    __slots__ = ("tag", "attrs", "children", "parent", "text", "style")
+
+    def __init__(self, tag, attrs=None, text=None, parent=None):
+        self.tag = tag
+        self.attrs = attrs or {}
+        self.children = []
+        self.parent = parent
+        self.text = text
+        self.style = None
+
+
+class _DomBuilder(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = _HtmlNode("#root")
+        self.cur = self.root
+
+    def handle_starttag(self, tag, attrs):
+        tag = (tag or "").lower()
+        ad = {}
+        for k, v in attrs:
+            if k:
+                ad[k.lower()] = v if v is not None else ""
+        node = _HtmlNode(tag, ad, parent=self.cur)
+        self.cur.children.append(node)
+        if tag == "li" and self.cur.tag in ("ul", "ol"):
+            node.children.append(_HtmlNode("#text", text="\u2022 ", parent=node))
+        if tag not in _HTML_VOID:
+            self.cur = node
+
+    def handle_startendtag(self, tag, attrs):
+        tag = (tag or "").lower()
+        ad = {}
+        for k, v in attrs:
+            if k:
+                ad[k.lower()] = v if v is not None else ""
+        self.cur.children.append(_HtmlNode(tag, ad, parent=self.cur))
+
+    def handle_endtag(self, tag):
+        tag = (tag or "").lower()
+        if tag in _HTML_VOID:
+            return
+        node = self.cur
+        while node is not None and node is not self.root:
+            if node.tag == tag:
+                self.cur = node.parent
+                return
+            node = node.parent
+
+    def handle_data(self, data):
+        if data:
+            self.cur.children.append(_HtmlNode("#text", text=data, parent=self.cur))
+
+    def handle_comment(self, data):
+        pass
+
+
+def _html_css_decls(text):
+    out = {}
+    for part in (text or "").split(";"):
+        if ":" not in part:
+            continue
+        k, v = part.split(":", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        if not k:
+            continue
+        if v.lower().endswith("!important"):
+            v = v[:-10].strip()
+        out[k] = v
+    return out
+
+
+def _html_css_specificity(sel):
+    ids = len(re.findall(r"#[A-Za-z0-9_-]+", sel))
+    classes = len(re.findall(r"\.[A-Za-z0-9_-]+", sel)) + len(re.findall(r"\[[^\]]*\]", sel))
+    tags = 0
+    for part in re.split(r"[\s>+~]+", sel):
+        p = re.sub(r"#[A-Za-z0-9_-]+|\.[A-Za-z0-9_-]+|\[[^\]]*\]", "", part).strip()
+        if re.match(r"^[A-Za-z][A-Za-z0-9_-]*$", p) and p != "*":
+            tags += 1
+    return ids * 100 + classes * 10 + tags
+
+
+def _html_css_rules(css_text):
+    css_text = re.sub(r"/\*.*?\*/", "", css_text or "", flags=re.S)
+    rules = []
+    order = 0
+    for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", css_text):
+        decls = _html_css_decls(m.group(2))
+        if not decls:
+            continue
+        for sel in m.group(1).split(","):
+            sel = sel.strip()
+            if not sel:
+                continue
+            sel = re.sub(r"::?[A-Za-z0-9_-]+(\([^)]*\))?", "", sel).strip()
+            if not sel:
+                continue
+            rules.append((sel, _html_css_specificity(sel), order, decls))
+            order += 1
+    return rules
+
+
+def _html_sel_match(node, sel):
+    tokens = re.findall(r">|[^\s>]+", sel)
+    if not tokens:
+        return False
+
+    def simple(n, s):
+        if s == "*":
+            return True
+        m = re.match(r"^([A-Za-z][A-Za-z0-9_-]*)", s)
+        if m:
+            if n.tag != m.group(1).lower():
+                return False
+            s = s[m.end():]
+        for cls in re.findall(r"\.([A-Za-z0-9_-]+)", s):
+            if cls not in (n.attrs.get("class") or "").split():
+                return False
+        for idv in re.findall(r"#([A-Za-z0-9_-]+)", s):
+            if (n.attrs.get("id") or "").strip() != idv:
+                return False
+        return True
+
+    if tokens[-1] == ">" or not simple(node, tokens[-1]):
+        return False
+    cur = node
+    idx = len(tokens) - 2
+    while idx >= 0:
+        if tokens[idx] == ">":
+            idx -= 1
+            if idx < 0:
+                return False
+            par = cur.parent
+            if par is None or par.tag == "#root" or not simple(par, tokens[idx]):
+                return False
+            cur = par
+            idx -= 1
+        else:
+            anc = cur.parent
+            found = False
+            while anc is not None and anc.tag != "#root":
+                if simple(anc, tokens[idx]):
+                    cur = anc
+                    found = True
+                    break
+                anc = anc.parent
+            if not found:
+                return False
+            idx -= 1
+    return True
+
+
+def _html_px(v, fs, f, pct_ref=None):
+    if v is None:
+        return None
+    v = str(v).strip().lower()
+    m = re.match(r"^(-?\d*\.?\d+)\s*(px|pt|em|rem|%)?$", v)
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = m.group(2) or ""
+    if unit == "px" or unit == "":
+        return num * f
+    if unit == "pt":
+        return num * f * 96.0 / 72.0
+    if unit == "em":
+        return num * fs
+    if unit == "rem":
+        return num * 14.0 * f
+    if unit == "%":
+        return None if pct_ref is None else pct_ref * num / 100.0
+    return None
+
+
+def _html_dim_spec(v, fs, f):
+    v = (v or "").strip().lower()
+    if not v or v in ("auto", "none", "inherit", "initial", "unset"):
+        return None
+    m = re.match(r"^(-?\d*\.?\d+)\s*(px|pt|em|rem|%)?$", v)
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = m.group(2) or ""
+    if unit == "%":
+        return ("pct", max(0.0, num))
+    if unit in ("px", ""):
+        return ("px", max(0.0, num * f))
+    if unit == "pt":
+        return ("px", max(0.0, num * f * 96.0 / 72.0))
+    if unit == "em":
+        return ("px", max(0.0, num * fs))
+    if unit == "rem":
+        return ("px", max(0.0, num * 14.0 * f))
+    return None
+
+
+def _html_font_px(v, parent_fs, f):
+    v = (v or "").strip().lower()
+    kw = {"xx-small": 9.0, "x-small": 10.0, "small": 13.0, "medium": 16.0,
+          "large": 18.0, "x-large": 24.0, "xx-large": 32.0}
+    if v in kw:
+        return max(5.0, round(kw[v] * f))
+    px = _html_px(v, parent_fs, f, pct_ref=parent_fs)
+    if px is None:
+        return None
+    return max(5.0, min(round(px), 400.0))
+
+
+def _html_box_sides(v, fs, f, pct_ref=None):
+    toks = (v or "").split()
+    vals = []
+    for t in toks[:4]:
+        px = _html_px(t, fs, f, pct_ref=pct_ref)
+        vals.append(max(0.0, px) if px is not None else 0.0)
+    if not vals:
+        return None
+    if len(vals) == 1:
+        return [vals[0]] * 4
+    if len(vals) == 2:
+        return [vals[0], vals[1], vals[0], vals[1]]
+    if len(vals) == 3:
+        return [vals[0], vals[1], vals[2], vals[1]]
+    return vals
+
+
+def _html_border_px(v, fs, f):
+    v = (v or "").strip().lower()
+    toks = v.split()
+    if not toks or "none" in toks or "hidden" in toks:
+        return 0.0
+    kw = {"thin": 1.0, "medium": 2.0, "thick": 3.0}
+    for tok in toks:
+        if tok in kw:
+            return kw[tok] * f
+        px = _html_px(tok, fs, f)
+        if px is not None:
+            return max(0.0, px)
+    if any(k in toks for k in ("solid", "dashed", "dotted", "double")):
+        return max(1.0, round(1.0 * f))
+    return 0.0
+
+
+def _html_apply_decls(st, decls, parent_fs, f):
+    for prop, val in decls.items():
+        prop = (prop or "").strip().lower()
+        v = (val or "").strip().lower()
+        if not prop or not v or prop.startswith("--"):
+            continue
+        if prop in ("color", "background", "background-color", "background-image",
+                    "box-shadow", "text-shadow", "-webkit-text-fill-color",
+                    "opacity", "filter", "text-fill-color", "outline-color"):
+            # 强制白字黑底: 忽略自定义颜色/背景/阴影
+            continue
+        if prop == "display":
+            d = v.split()[0]
+            if d == "none":
+                st["display"] = "none"
+            elif d in ("flex", "inline-flex"):
+                st["display"] = "flex"
+            elif d in ("inline", "inline-block", "inline-table"):
+                st["display"] = "inline"
+            else:
+                st["display"] = "block"
+        elif prop == "flex-direction":
+            st["flex_dir"] = "column" if v.startswith("column") else "row"
+        elif prop == "justify-content":
+            j = v.split()[0]
+            j = {"start": "flex-start", "left": "flex-start",
+                 "end": "flex-end", "right": "flex-end"}.get(j, j)
+            st["justify"] = j
+        elif prop == "align-items":
+            a = v.split()[0]
+            a = {"start": "flex-start", "end": "flex-end"}.get(a, a)
+            st["align_items"] = a
+        elif prop in ("gap", "row-gap", "column-gap"):
+            g = _html_px(v.split()[0], st["fs"], f)
+            if g is not None:
+                st["gap"] = max(0.0, g)
+        elif prop == "flex":
+            parts = v.split()
+            if parts and parts[0] == "none":
+                st["grow"] = 0.0
+            elif parts and parts[0] != "auto":
+                if re.match(r"^\d+(\.\d+)?$", parts[0]):
+                    st["grow"] = max(0.0, float(parts[0]))
+                else:
+                    spec = _html_dim_spec(parts[0], st["fs"], f)
+                    if spec is not None:
+                        st["width"] = spec
+                for tok in parts[1:]:
+                    spec = _html_dim_spec(tok, st["fs"], f)
+                    if spec is not None and st["width"] is None:
+                        st["width"] = spec
+        elif prop == "flex-grow":
+            try:
+                st["grow"] = max(0.0, float(v))
+            except ValueError:
+                pass
+        elif prop == "font-size":
+            px = _html_font_px(v, parent_fs, f)
+            if px is not None:
+                st["fs"] = px
+        elif prop == "font-weight":
+            if v in ("bold", "bolder"):
+                st["bold"] = True
+            elif v in ("normal", "lighter"):
+                st["bold"] = False
+            else:
+                try:
+                    st["bold"] = float(v) >= 600
+                except ValueError:
+                    pass
+        elif prop == "font-style":
+            st["italic"] = v.startswith("italic") or v.startswith("oblique")
+        elif prop in ("text-decoration", "text-decoration-line"):
+            if "none" in v:
+                st["underline"] = False
+                st["strike"] = False
+            if "underline" in v:
+                st["underline"] = True
+            if "line-through" in v:
+                st["strike"] = True
+        elif prop == "text-align":
+            a = v.split()[0]
+            a = {"start": "left", "end": "right"}.get(a, a)
+            if a in ("left", "center", "right", "justify"):
+                st["align"] = a
+        elif prop == "white-space":
+            ws = v.split()[0]
+            if ws in ("pre", "pre-wrap", "pre-line", "nowrap", "normal"):
+                st["ws"] = "pre-wrap" if ws == "pre-line" else ws
+        elif prop in ("padding", "margin"):
+            sides = _html_box_sides(v, st["fs"], f)
+            if sides is not None:
+                st["pad" if prop == "padding" else "margin"] = sides
+        elif prop in ("padding-top", "padding-right", "padding-bottom", "padding-left"):
+            px = _html_px(v, st["fs"], f)
+            if px is not None:
+                idx = ("padding-top", "padding-right", "padding-bottom",
+                       "padding-left").index(prop)
+                st["pad"][idx] = max(0.0, px)
+        elif prop in ("margin-top", "margin-right", "margin-bottom", "margin-left"):
+            px = _html_px(v, st["fs"], f)
+            if px is not None:
+                idx = ("margin-top", "margin-right", "margin-bottom",
+                       "margin-left").index(prop)
+                st["margin"][idx] = max(0.0, px)
+        elif prop == "border":
+            w = _html_border_px(v, st["fs"], f)
+            st["border"] = [w, w, w, w]
+        elif prop in ("border-top", "border-right", "border-bottom", "border-left"):
+            w = _html_border_px(v, st["fs"], f)
+            idx = ("border-top", "border-right", "border-bottom",
+                   "border-left").index(prop)
+            st["border"][idx] = w
+        elif prop == "border-width":
+            sides = _html_box_sides(v, st["fs"], f)
+            if sides is not None:
+                st["border"] = sides
+        elif prop == "border-radius":
+            tok = v.split()[0]
+            if tok.endswith("%"):
+                st["radius"] = 9999.0
+            else:
+                px = _html_px(tok, st["fs"], f)
+                if px is not None:
+                    st["radius"] = max(0.0, px)
+        elif prop == "line-height":
+            if re.match(r"^\d+(\.\d+)?$", v):
+                st["lh"] = ("mul", max(0.5, float(v)))
+            else:
+                px = _html_px(v, st["fs"], f, pct_ref=st["fs"])
+                if px is not None:
+                    st["lh"] = ("px", max(1.0, px))
+        elif prop in ("width", "height"):
+            spec = _html_dim_spec(v, st["fs"], f)
+            if spec is not None:
+                st[prop] = spec
+            elif v in ("auto", "none"):
+                st[prop] = None
+
+
+def _html_base_style(f):
+    return {
+        "display": "block",
+        "fs": round(14.0 * f),
+        "bold": False, "italic": False, "underline": False, "strike": False,
+        "align": "left", "ws": "normal",
+        "pad": [0.0, 0.0, 0.0, 0.0], "margin": [0.0, 0.0, 0.0, 0.0],
+        "border": [0.0, 0.0, 0.0, 0.0], "radius": 0.0,
+        "width": None, "height": None, "lh": None, "grow": 0.0,
+        "flex_dir": "row", "justify": "flex-start",
+        "align_items": "stretch", "gap": 0.0,
+    }
+
+
+def _html_compute_style(node, parent, rules, f, base_style):
+    tag = node.tag
+    p = parent or base_style
+    parent_fs = p.get("fs", 14.0 * f)
+    st = {
+        "display": "block" if tag in _HTML_BLOCK_TAGS else "inline",
+        "fs": parent_fs,
+        "bold": bool(p.get("bold", False)),
+        "italic": bool(p.get("italic", False)),
+        "underline": bool(p.get("underline", False)),
+        "strike": bool(p.get("strike", False)),
+        "align": p.get("align", "left"),
+        "ws": p.get("ws", "normal"),
+        "pad": [0.0, 0.0, 0.0, 0.0],
+        "margin": [0.0, 0.0, 0.0, 0.0],
+        "border": [0.0, 0.0, 0.0, 0.0],
+        "radius": 0.0,
+        "width": None,
+        "height": None,
+        "lh": p.get("lh"),
+        "grow": 0.0,
+        "flex_dir": "row",
+        "justify": "flex-start",
+        "align_items": "stretch",
+        "gap": 0.0,
+    }
+    if tag in _HTML_HIDDEN_TAGS:
+        st["display"] = "none"
+    if tag in ("b", "strong", "dt"):
+        st["bold"] = True
+    if tag in ("i", "em", "cite", "var"):
+        st["italic"] = True
+    if tag in ("u", "ins"):
+        st["underline"] = True
+    if tag in ("s", "del", "strike"):
+        st["strike"] = True
+    if tag == "small":
+        st["fs"] = max(5.0, round(parent_fs * 0.85))
+    if tag == "big":
+        st["fs"] = max(5.0, round(parent_fs * 1.2))
+    if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        st["bold"] = True
+        st["fs"] = round({"h1": 24, "h2": 21, "h3": 18, "h4": 16,
+                          "h5": 14, "h6": 13}[tag] * f)
+        st["margin"] = [6.0 * f, 0.0, 6.0 * f, 0.0]
+    elif tag == "p":
+        st["margin"] = [4.0 * f, 0.0, 4.0 * f, 0.0]
+    elif tag in ("ul", "ol"):
+        st["pad"] = [0.0, 0.0, 0.0, 16.0 * f]
+        st["margin"] = [2.0 * f, 0.0, 2.0 * f, 0.0]
+    elif tag == "li":
+        st["margin"] = [1.0 * f, 0.0, 1.0 * f, 0.0]
+    elif tag == "blockquote":
+        st["pad"] = [0.0, 0.0, 0.0, 10.0 * f]
+        st["margin"] = [4.0 * f, 0.0, 4.0 * f, 0.0]
+    elif tag == "pre":
+        st["ws"] = "pre"
+        st["margin"] = [4.0 * f, 0.0, 4.0 * f, 0.0]
+    elif tag == "hr":
+        st["margin"] = [4.0 * f, 0.0, 4.0 * f, 0.0]
+    elif tag == "tr":
+        st["display"] = "flex"
+        st["flex_dir"] = "row"
+    elif tag in ("td", "th"):
+        st["display"] = "block"
+        st["grow"] = 1.0
+        st["pad"] = [2.0 * f, 4.0 * f, 2.0 * f, 4.0 * f]
+        if tag == "th":
+            st["bold"] = True
+    elif tag in ("html", "body", "table", "thead", "tbody", "tfoot"):
+        st["display"] = "block"
+    if tag == "center":
+        st["align"] = "center"
+    matched = []
+    for sel, spec, order, decls in rules:
+        if _html_sel_match(node, sel):
+            matched.append((spec, order, decls))
+    matched.sort(key=lambda x: (x[0], x[1]))
+    for _spec, _order, decls in matched:
+        _html_apply_decls(st, decls, parent_fs, f)
+    inline = node.attrs.get("style")
+    if inline:
+        _html_apply_decls(st, _html_css_decls(inline), parent_fs, f)
+    st["fs"] = max(5.0, min(400.0, round(float(st["fs"]))))
+    return st
+
+
+def _html_compute_styles(node, parent_style, rules, f, base_style):
+    for c in node.children:
+        if c.tag == "#text":
+            continue
+        c.style = _html_compute_style(c, parent_style, rules, f, base_style)
+        _html_compute_styles(c, c.style, rules, f, base_style)
+
+
+class _HtmlCtx:
+    __slots__ = ("card_w", "card_h", "f", "ops", "cache")
+
+    def __init__(self, card_w, card_h):
+        self.card_w = float(card_w)
+        self.card_h = float(card_h)
+        self.f = dpi_f
+        self.ops = []
+        self.cache = {}
+
+    def mw(self, text, px, style=0):
+        key = (text, int(px), style)
+        v = self.cache.get(key)
+        if v is None:
+            v = measure_text_px(text, max(1, int(px)), style)
+            self.cache[key] = v
+        return v
+
+
+def _html_font_bits(st):
+    bits = 0
+    if st.get("bold"):
+        bits |= 1
+    if st.get("italic"):
+        bits |= 2
+    if st.get("underline"):
+        bits |= 4
+    if st.get("strike"):
+        bits |= 8
+    return bits
+
+
+def _html_norm_text(text, ws):
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if ws in ("pre", "pre-wrap"):
+        return text.replace("\t", "    ")
+    return re.sub(r"\s+", " ", text)
+
+
+def _html_collect_runs(nodes, parent_style):
+    runs = []
+
+    def walk(n, st):
+        if n.tag == "#text":
+            ws = st.get("ws", "normal")
+            txt = _html_norm_text(n.text, ws)
+            if txt:
+                runs.append((txt, st, False))
+            return
+        if n.tag == "br":
+            runs.append(("\n", st, True))
+            return
+        if n.tag in ("img", "hr", "meta", "link", "input"):
+            return
+        nst = n.style if n.style is not None else st
+        if nst.get("display") == "none":
+            return
+        for c in n.children:
+            walk(c, nst)
+
+    for n in nodes:
+        if n.tag == "#text":
+            ws = parent_style.get("ws", "normal")
+            txt = _html_norm_text(n.text, ws)
+            if txt:
+                runs.append((txt, parent_style, False))
+        else:
+            nst = n.style
+            if nst is None or nst.get("display") == "none":
+                continue
+            walk(n, nst)
+    return runs
+
+
+def _html_tokenize(runs):
+    tokens = []
+    cjk = "\\u2E80-\\u9FFF\\uF900-\\uFAFF\\uFF00-\\uFFEF"
+    word_re = re.compile("[%s]|[^\\s%s]+" % (cjk, cjk))
+    for txt, st, is_br in runs:
+        if is_br:
+            tokens.append(("br", "", st))
+            continue
+        ws = st.get("ws", "normal")
+        if ws in ("pre", "pre-wrap"):
+            buf = ""
+            for ch in txt:
+                if ch == "\n":
+                    if buf:
+                        tokens.append(("word", buf, st))
+                        buf = ""
+                    tokens.append(("br", "", st))
+                elif ch == " ":
+                    if buf:
+                        tokens.append(("word", buf, st))
+                        buf = ""
+                    tokens.append(("space", " ", st))
+                else:
+                    buf += ch
+            if buf:
+                tokens.append(("word", buf, st))
+        else:
+            for part in re.split(r"( )", txt):
+                if not part:
+                    continue
+                if part == " ":
+                    tokens.append(("space", " ", st))
+                    continue
+                for seg in word_re.findall(part):
+                    tokens.append(("word", seg, st))
+    return tokens
+
+
+def _html_run_lh(st):
+    lh = st.get("lh")
+    if lh is None:
+        return st["fs"] * 1.35
+    if lh[0] == "mul":
+        return st["fs"] * lh[1]
+    return lh[1]
+
+
+def _html_layout_inline(nodes, x, y, max_w, ctx, parent_style):
+    runs = _html_collect_runs(nodes, parent_style)
+    if not runs:
+        return 0.0
+    tokens = _html_tokenize(runs)
+    if not tokens:
+        return 0.0
+    max_w = max(1.0, max_w)
+    allow_wrap = parent_style.get("ws", "normal") not in ("nowrap", "pre")
+    align = parent_style.get("align", "left")
+    lines = []
+    cur = {"runs": [], "w": 0.0, "h": 0.0}
+
+    def push_run(txt, st, tw, lh):
+        if cur["runs"] and cur["runs"][-1][1] is st:
+            prev_txt, _pst, prev_w = cur["runs"][-1]
+            cur["runs"][-1] = (prev_txt + txt, st, prev_w + tw)
+        else:
+            cur["runs"].append((txt, st, tw))
+        cur["w"] += tw
+        if lh > cur["h"]:
+            cur["h"] = lh
+
+    def flush():
+        while cur["runs"] and cur["runs"][-1][0].strip() == "":
+            cur["w"] -= cur["runs"][-1][2]
+            cur["runs"].pop()
+        cur["w"] = max(0.0, cur["w"])
+        lines.append({"runs": cur["runs"], "w": cur["w"], "h": cur["h"]})
+        cur["runs"] = []
+        cur["w"] = 0.0
+        cur["h"] = 0.0
+
+    for kind, text, st in tokens:
+        if kind == "br":
+            if cur["h"] <= 0:
+                cur["h"] = _html_run_lh(st)
+            flush()
+            continue
+        lh = _html_run_lh(st)
+        bits = _html_font_bits(st)
+        if kind == "space":
+            if not cur["runs"] and allow_wrap:
+                continue
+            tw = ctx.mw(" ", st["fs"], bits)
+            if allow_wrap and cur["runs"] and cur["w"] + tw > max_w + 0.01:
+                flush()
+                continue
+            push_run(" ", st, tw, lh)
+            continue
+        tw = ctx.mw(text, st["fs"], bits)
+        if allow_wrap and cur["runs"] and cur["w"] + tw > max_w + 0.01:
+            flush()
+        if tw <= max_w or not allow_wrap:
+            push_run(text, st, tw, lh)
+            continue
+        piece = ""
+        pw = 0.0
+        for ch in text:
+            cw = ctx.mw(ch, st["fs"], bits)
+            if piece and cur["w"] + pw + cw > max_w + 0.01:
+                push_run(piece, st, pw, lh)
+                piece = ""
+                pw = 0.0
+                flush()
+            piece += ch
+            pw += cw
+        if piece:
+            if allow_wrap and cur["runs"] and cur["w"] + pw > max_w + 0.01:
+                flush()
+            push_run(piece, st, pw, lh)
+    if cur["runs"] or cur["h"] > 0:
+        flush()
+    if not lines:
+        return 0.0
+    line_y = y
+    for ln in lines:
+        lh = ln["h"] if ln["h"] > 0 else parent_style["fs"] * 1.35
+        off = 0.0
+        if align == "center":
+            off = (max_w - ln["w"]) / 2.0
+        elif align == "right":
+            off = max_w - ln["w"]
+        rx = x + max(0.0, off)
+        for txt, st, tw in ln["runs"]:
+            if not txt:
+                continue
+            bits = _html_font_bits(st)
+            ctx.ops.append(("t", int(round(rx)), int(round(line_y)), int(round(lh)),
+                            txt, int(st["fs"]), bits, int(math.ceil(tw)) + 6, 255))
+            rx += tw
+        line_y += lh
+    return line_y - y
+
+
+def _html_resolve_dim(spec, ref):
+    if spec is None:
+        return None
+    if spec[0] == "px":
+        return spec[1]
+    if spec[0] == "pct":
+        if ref is None:
+            return None
+        return ref * spec[1] / 100.0
+    return None
+
+
+def _html_shift_ops(ops, s0, s1, dx, dy):
+    for i in range(s0, s1):
+        op = ops[i]
+        if op[0] == "t":
+            ops[i] = ("t", op[1] + dx, op[2] + dy, op[3], op[4], op[5],
+                      op[6], op[7], op[8])
+        elif op[0] == "b":
+            ops[i] = ("b", op[1] + dx, op[2] + dy, op[3], op[4], op[5],
+                      op[6], op[7])
+        elif op[0] == "l":
+            ops[i] = ("l", op[1] + dx, op[2] + dy, op[3], op[4], op[5])
+
+
+def _html_inline_unwrapped_width(nodes, parent_style, ctx):
+    runs = _html_collect_runs(nodes, parent_style)
+    tokens = _html_tokenize(runs)
+    total = 0.0
+    cur = 0.0
+    for kind, text, st in tokens:
+        if kind == "br":
+            total = max(total, cur)
+            cur = 0.0
+            continue
+        cur += ctx.mw(text, st["fs"], _html_font_bits(st))
+    return max(total, cur)
+
+
+def _html_intrinsic_width(node, ctx, limit):
+    st = node.style
+    if st is None or st.get("display") == "none":
+        return 0.0
+    if st.get("width") is not None:
+        v = _html_resolve_dim(st["width"], limit)
+        if v is not None:
+            return min(max(0.0, v), limit)
+    pad, bdr = st["pad"], st["border"]
+    extra_x = pad[1] + pad[3] + bdr[1] + bdr[3]
+    if node.tag == "#inline":
+        max_w = 0.0
+        group = []
+
+        def flush_inline():
+            nonlocal max_w, group
+            if group:
+                max_w = max(max_w, _html_inline_unwrapped_width(group, st, ctx))
+                group = []
+
+        for c in node.children:
+            if c.tag == "#text":
+                group.append(c)
+                continue
+            cst = c.style
+            if cst is None or cst.get("display") == "none":
+                continue
+            if c.tag == "br":
+                group.append(c)
+                continue
+            if cst["display"] in ("block", "flex"):
+                flush_inline()
+                max_w = max(max_w, _html_intrinsic_width(c, ctx, limit)
+                            + cst["margin"][3] + cst["margin"][1])
+            else:
+                group.append(c)
+        flush_inline()
+        return min(limit, max_w + extra_x)
+    if st["display"] == "flex":
+        items = _html_flex_items(node, st)
+        inner = 0.0
+        if st.get("flex_dir") == "column":
+            for it in items:
+                ist = it.style
+                inner = max(inner, _html_intrinsic_width(it, ctx, limit)
+                            + ist["margin"][3] + ist["margin"][1])
+        else:
+            total = 0.0
+            for i, it in enumerate(items):
+                ist = it.style
+                total += _html_intrinsic_width(it, ctx, limit) \
+                    + ist["margin"][3] + ist["margin"][1]
+                if i:
+                    total += st.get("gap", 0.0)
+            inner = total
+        return min(limit, inner + extra_x)
+    max_w = 0.0
+    group = []
+
+    def flush_inline():
+        nonlocal max_w, group
+        if group:
+            max_w = max(max_w, _html_inline_unwrapped_width(group, st, ctx))
+            group = []
+
+    for c in node.children:
+        if c.tag == "#text":
+            group.append(c)
+            continue
+        cst = c.style
+        if cst is None or cst.get("display") == "none":
+            continue
+        if c.tag == "br":
+            group.append(c)
+            continue
+        if cst["display"] in ("block", "flex"):
+            flush_inline()
+            max_w = max(max_w, _html_intrinsic_width(c, ctx, limit)
+                        + cst["margin"][3] + cst["margin"][1])
+        else:
+            group.append(c)
+    flush_inline()
+    return min(limit, max_w + extra_x)
+
+
+def _html_flex_items(node, st):
+    items = []
+    group = []
+
+    def mk_anon(nodes):
+        anon = _HtmlNode("#inline")
+        anon.children = list(nodes)
+        ast = dict(st)
+        ast.update({"display": "block", "width": None, "height": None,
+                    "grow": 0.0, "pad": [0.0, 0.0, 0.0, 0.0],
+                    "margin": [0.0, 0.0, 0.0, 0.0],
+                    "border": [0.0, 0.0, 0.0, 0.0], "radius": 0.0})
+        anon.style = ast
+        return anon
+
+    def flush_group():
+        nonlocal group
+        if group:
+            if any((g.tag != "#text" or (g.text or "").strip()) for g in group):
+                items.append(mk_anon(group))
+            group = []
+
+    for c in node.children:
+        if c.tag == "#text":
+            group.append(c)
+            continue
+        cst = c.style
+        if cst is None or cst.get("display") == "none":
+            continue
+        if c.tag in ("br",):
+            group.append(c)
+            continue
+        if c.tag == "hr":
+            flush_group()
+            continue
+        if cst["display"] in ("block", "flex"):
+            flush_group()
+            items.append(c)
+        else:
+            group.append(c)
+    flush_group()
+    return items
+
+
+def _html_layout_children(node, st, x, y, cw, ctx, definite_h=None):
+    kids = node.children
+    if st.get("display") == "flex":
+        return _html_layout_flex(node, st, kids, x, y, cw, ctx, definite_h)
+    cursor = y
+    group = []
+
+    def flush_group():
+        nonlocal cursor, group
+        if group:
+            h = _html_layout_inline(group, x, cursor, cw, ctx, st)
+            cursor += h
+            group = []
+
+    for c in kids:
+        if c.tag == "#text":
+            group.append(c)
+            continue
+        cst = c.style
+        if cst is None or cst.get("display") == "none":
+            continue
+        if c.tag == "br":
+            group.append(c)
+            continue
+        if c.tag == "hr":
+            flush_group()
+            ml, mr = cst["margin"][3], cst["margin"][1]
+            mt, mb = cst["margin"][0], cst["margin"][2]
+            cursor += mt
+            lw = max(1.0, cst["border"][0] if cst["border"][0] > 0 else 1.0 * ctx.f)
+            ctx.ops.append(("l", int(round(x + ml)), int(round(cursor)),
+                            max(1, int(round(max(0.0, cw - ml - mr)))),
+                            int(round(lw)), 0x55))
+            cursor += lw + mb
+            continue
+        if cst["display"] in ("block", "flex"):
+            flush_group()
+            _ow, oh = _html_layout_element(c, x, cursor, cw, ctx, st)
+            cursor += oh
+        else:
+            group.append(c)
+    flush_group()
+    return cursor - y
+
+
+def _html_layout_element(node, x, y, avail_w, ctx, parent_style,
+                         forced_w=None, forced_h=None):
+    st = node.style
+    if st is None or st.get("display") == "none":
+        return 0.0, 0.0
+    ml, mr = st["margin"][3], st["margin"][1]
+    mt, mb = st["margin"][0], st["margin"][2]
+    inner_avail = max(0.0, avail_w - ml - mr)
+    if forced_w is not None:
+        bw = max(0.0, forced_w)
+    elif st.get("width") is not None:
+        v = _html_resolve_dim(st["width"], avail_w)
+        bw = min(max(0.0, v), inner_avail) if v is not None else inner_avail
+    else:
+        bw = inner_avail
+    pad = st["pad"]
+    bdr = st["border"]
+    bx = x + ml
+    by = y + mt
+    content_x = bx + bdr[3] + pad[3]
+    content_y = by + bdr[0] + pad[0]
+    content_w = max(0.0, bw - bdr[1] - bdr[3] - pad[1] - pad[3])
+    fixed_bh = None
+    if forced_h is not None:
+        fixed_bh = max(0.0, forced_h)
+    elif st.get("height") is not None:
+        v = _html_resolve_dim(st["height"], ctx.card_h)
+        if v is not None:
+            fixed_bh = max(0.0, v)
+    content_h_def = None
+    if fixed_bh is not None:
+        content_h_def = max(0.0, fixed_bh - bdr[0] - bdr[2] - pad[0] - pad[2])
+    if node.tag == "hr":
+        lw = max(1.0, bdr[0] if bdr[0] > 0 else 1.0 * ctx.f)
+        ctx.ops.append(("l", int(round(content_x)), int(round(content_y)),
+                        max(1, int(round(content_w))), int(round(lw)), 0x55))
+        content_used_h = lw
+    elif node.tag == "br":
+        content_used_h = st["fs"] * 1.35
+    else:
+        content_used_h = _html_layout_children(node, st, content_x, content_y,
+                                               content_w, ctx, content_h_def)
+    content_h = content_h_def if content_h_def is not None else content_used_h
+    bh = bdr[0] + bdr[2] + pad[0] + pad[2] + content_h
+    bmax = max(bdr) if bdr else 0.0
+    if bmax > 0 and bw > 0 and bh > 0:
+        rr = min(st["radius"], bw / 2.0, bh / 2.0)
+        ctx.ops.append(("b", int(round(bx)), int(round(by)), int(round(bw)),
+                        int(round(bh)), int(round(rr)), int(round(bmax)),
+                        _HTML_BORDER_ALPHA))
+    return bw + ml + mr, mt + bh + mb
+
+
+def _html_layout_flex(node, st, kids, x, y, cw, ctx, definite_h=None):
+    items = _html_flex_items(node, st)
+    if not items:
+        return 0.0
+    direction = st.get("flex_dir", "row")
+    gap = st.get("gap", 0.0)
+    align_items = st.get("align_items", "stretch")
+    justify = st.get("justify", "flex-start")
+    n = len(items)
+    if direction == "row":
+        base = []
+        grows = []
+        for it in items:
+            ist = it.style
+            ml, mr = ist["margin"][3], ist["margin"][1]
+            spec = ist.get("width")
+            if spec is not None:
+                v = _html_resolve_dim(spec, cw)
+                w = max(0.0, min(v, max(0.0, cw - ml - mr))) if v is not None else max(0.0, cw - ml - mr)
+            elif ist.get("grow", 0.0) > 0:
+                w = 0.0
+            else:
+                w = min(cw, max(0.0, _html_intrinsic_width(it, ctx, cw)))
+                w = max(0.0, min(w, cw - ml - mr))
+            base.append(w)
+            grows.append(max(0.0, ist.get("grow", 0.0)))
+        total_gap = gap * (n - 1)
+        margins = sum(it.style["margin"][3] + it.style["margin"][1] for it in items)
+        used = sum(base) + margins + total_gap
+        free = cw - used
+        if free > 0:
+            gsum = sum(grows)
+            if gsum > 0:
+                for i in range(n):
+                    if grows[i] > 0:
+                        base[i] += free * grows[i] / gsum
+                free = 0.0
+        elif free < 0:
+            auto_idx = [i for i in range(n)
+                        if items[i].style.get("width") is None and grows[i] <= 0]
+            auto_w = sum(base[i] for i in auto_idx)
+            if auto_w > 0:
+                ratio = max(0.0, (auto_w + free) / auto_w)
+                for i in auto_idx:
+                    base[i] *= ratio
+            used = sum(base) + margins + total_gap
+            free = max(0.0, cw - used)
+        lead = 0.0
+        extra_between = 0.0
+        if free > 0:
+            if justify in ("flex-end", "end", "right"):
+                lead = free
+            elif justify == "center":
+                lead = free / 2.0
+            elif justify == "space-between":
+                extra_between = free / (n - 1) if n > 1 else 0.0
+            elif justify == "space-around":
+                extra_between = free / n
+                lead = extra_between / 2.0
+            elif justify == "space-evenly":
+                extra_between = free / (n + 1)
+                lead = extra_between
+        cursor = x + lead
+        parts = []
+        max_h = 0.0
+        for i, it in enumerate(items):
+            ist = it.style
+            ml, mr = ist["margin"][3], ist["margin"][1]
+            mt, mb = ist["margin"][0], ist["margin"][2]
+            forced_h = None
+            if definite_h is not None and align_items == "stretch":
+                forced_h = max(0.0, definite_h - mt - mb)
+            s0 = len(ctx.ops)
+            _ow, oh = _html_layout_element(it, cursor, y, base[i] + ml + mr, ctx,
+                                           st, forced_w=base[i], forced_h=forced_h)
+            parts.append((s0, len(ctx.ops), oh))
+            if oh > max_h:
+                max_h = oh
+            cursor += base[i] + ml + mr + gap + extra_between
+        total_h = definite_h if definite_h is not None else max_h
+        if align_items != "stretch" or definite_h is None:
+            for (s0, s1, oh) in parts:
+                if align_items == "center":
+                    dy = (total_h - oh) / 2.0
+                elif align_items in ("flex-end", "end"):
+                    dy = total_h - oh
+                else:
+                    dy = 0.0
+                if abs(dy) >= 0.5:
+                    _html_shift_ops(ctx.ops, s0, s1, 0, int(round(dy)))
+        return total_h
+    # column
+    widths = []
+    nat_heights = []
+    grows = []
+    for it in items:
+        ist = it.style
+        ml, mr = ist["margin"][3], ist["margin"][1]
+        spec = ist.get("width")
+        if spec is not None:
+            v = _html_resolve_dim(spec, cw)
+            bw_i = max(0.0, min(v, max(0.0, cw - ml - mr))) if v is not None else max(0.0, cw - ml - mr)
+        elif align_items in ("center", "flex-end", "end", "right"):
+            bw_i = min(max(0.0, cw - ml - mr), _html_intrinsic_width(it, ctx, cw))
+        else:
+            bw_i = max(0.0, cw - ml - mr)
+        widths.append(bw_i)
+        grows.append(max(0.0, ist.get("grow", 0.0)))
+        saved = ctx.ops
+        ctx.ops = []
+        _ow, oh = _html_layout_element(it, 0, 0, bw_i + ml + mr, ctx, st,
+                                       forced_w=bw_i, forced_h=None)
+        ctx.ops = saved
+        nat_heights.append(oh)
+    total_gap = gap * (n - 1)
+    nat_total = sum(nat_heights) + total_gap
+    extra_h = [0.0] * n
+    leftover = 0.0
+    if definite_h is not None:
+        free = definite_h - nat_total
+        if free > 0:
+            gsum = sum(grows)
+            if gsum > 0:
+                for i in range(n):
+                    if grows[i] > 0:
+                        extra_h[i] = free * grows[i] / gsum
+                leftover = 0.0
+            else:
+                leftover = free
+        used_h = definite_h
+    else:
+        used_h = nat_total
+    lead = 0.0
+    extra_between = 0.0
+    if leftover > 0:
+        if justify in ("flex-end", "end", "right"):
+            lead = leftover
+        elif justify == "center":
+            lead = leftover / 2.0
+        elif justify == "space-between":
+            extra_between = leftover / (n - 1) if n > 1 else 0.0
+        elif justify == "space-around":
+            extra_between = leftover / n
+            lead = extra_between / 2.0
+        elif justify == "space-evenly":
+            extra_between = leftover / (n + 1)
+            lead = extra_between
+    cursor = y + lead
+    for i, it in enumerate(items):
+        ist = it.style
+        ml, mr = ist["margin"][3], ist["margin"][1]
+        mt, mb = ist["margin"][0], ist["margin"][2]
+        bw_i = widths[i]
+        forced_h = None
+        if extra_h[i] > 0:
+            forced_h = max(0.0, nat_heights[i] - mt - mb + extra_h[i])
+        outer_w = bw_i + ml + mr
+        if align_items == "center":
+            ix = x + max(0.0, (cw - outer_w) / 2.0)
+        elif align_items in ("flex-end", "end", "right"):
+            ix = x + max(0.0, cw - outer_w)
+        else:
+            ix = x
+        _ow, oh = _html_layout_element(it, ix, cursor, outer_w, ctx, st,
+                                       forced_w=bw_i, forced_h=forced_h)
+        step_h = (nat_heights[i] + extra_h[i]) if forced_h is not None else oh
+        cursor += step_h + gap + extra_between
+    return used_h
+
+
+def _html_render(code, card_w, card_h):
+    if not code or not code.strip():
+        return []
+    b = _DomBuilder()
+    try:
+        b.feed(code)
+        b.close()
+    except Exception:
+        pass
+    root = b.root
+    f = dpi_f
+    css_parts = []
+
+    def collect(n):
+        if n.tag == "style":
+            css_parts.append("".join(c.text or "" for c in n.children if c.tag == "#text"))
+            return
+        for c in n.children:
+            collect(c)
+
+    collect(root)
+    rules = _html_css_rules("\n".join(css_parts))
+    base = _html_base_style(f)
+    for c in root.children:
+        if c.tag != "#text":
+            c.style = _html_compute_style(c, base, rules, f, base)
+            _html_compute_styles(c, c.style, rules, f, base)
+    html_node = None
+    for c in root.children:
+        if c.tag == "html":
+            html_node = c
+            break
+    container = None
+    if html_node is not None:
+        for c in html_node.children:
+            if c.tag == "body":
+                container = c
+                break
+        if container is None:
+            container = html_node
+    else:
+        for c in root.children:
+            if c.tag == "body":
+                container = c
+                break
+    ctx = _HtmlCtx(card_w, card_h)
+    if container is None:
+        _html_layout_children(root, base, 0.0, 0.0, float(card_w), ctx, float(card_h))
+    else:
+        cst = container.style
+        ml, mr = cst["margin"][3], cst["margin"][1]
+        mt, mb = cst["margin"][0], cst["margin"][2]
+        forced_w = max(0.0, float(card_w) - ml - mr)
+        forced_h = max(0.0, float(card_h) - mt - mb)
+        _html_layout_element(container, 0.0, 0.0, float(card_w), ctx, base,
+                             forced_w=forced_w, forced_h=forced_h)
+    return ctx.ops
+
+
+def _html_card_size(long_v, high_v):
+    f = dpi_f
+    max_w = max(dot_px * 2, scr_w - round(40 * f))
+    max_h = max(bar_h_px, scr_h - margin_px - round(24 * f))
+    try:
+        lw = float(long_v)
+    except (TypeError, ValueError):
+        lw = 240.0
+    try:
+        lh = float(high_v)
+    except (TypeError, ValueError):
+        lh = 120.0
+    if not math.isfinite(lw):
+        lw = 240.0
+    if not math.isfinite(lh):
+        lh = 120.0
+    w = int(max(dot_px * 2, min(round(lw * f), max_w)))
+    h = int(max(dot_px, min(round(lh * f), max_h)))
+    r = int(min(round(16 * f), h // 2, w // 2))
+    return w, h, r
+
+
+def _bar_dims(ent):
+    if ent is not None and ent.get("kind") == "html":
+        return _html_card_size(ent.get("long", 240), ent.get("high", 120))
+    p1 = ent.get("part1", "") if ent is not None else ""
+    p2 = ent.get("part2", "") if ent is not None else ""
+    return _bar_width_for(p1, p2), bar_h_px, bar_h_px // 2
+
+
+def _ensure_html_ops(ent):
+    if ent.get("kind") != "html":
+        return []
+    w, h, _r = _html_card_size(ent.get("long", 240), ent.get("high", 120))
+    key = (ent.get("code", ""), w, h, round(dpi_f * 1000))
+    if ent.get("ops_key") == key and ent.get("ops") is not None:
+        return ent["ops"]
+    try:
+        ops = _html_render(ent.get("code", ""), w, h)
+    except Exception:
+        ops = []
+    ent["ops"] = ops
+    ent["ops_key"] = key
+    return ops
+
+
+def _sync_cur_bar_geom(ent):
+    global bar_px_w, bar_px_h, bar_r_px
+    w, h, r = _bar_dims(ent)
+    changed = (w, h, r) != (bar_px_w, bar_px_h, bar_r_px)
+    bar_px_w, bar_px_h, bar_r_px = w, h, r
+    return changed
+
+
+def _eval_step_payload(st, now_dt):
+    if st.get("kind") == "step2":
+        long_v = _to_num(_eval_expr(st["long"], now_dt))
+        high_v = _to_num(_eval_expr(st["high"], now_dt))
+        return {"kind": "html", "long": long_v, "high": high_v,
+                "code": subst_placeholders(st["code"], now_dt),
+                "ops": None, "ops_key": None}
+    return {"kind": "text",
+            "part1": _fmt_val(_eval_expr(st["part1"], now_dt)),
+            "part2": _fmt_val(_eval_expr(st["part2"], now_dt))}
+
+
+def _loop_bar_payload(w, now_dt):
+    if w.get("media"):
+        p1, p2 = _media_bar_text()
+        return {"kind": "text", "part1": p1, "part2": p2}
+    if w.get("gh2fa"):
+        p1, p2 = _gh2fa_bar_text()
+        return {"kind": "text", "part1": p1, "part2": p2}
+    if w.get("ai"):
+        p1, p2 = _ai_bar_text()
+        return {"kind": "text", "part1": p1, "part2": p2}
+    return _eval_step_payload(w["steps"][-1], now_dt)
+
+
+def _payload_apply(ent, payload):
+    pkind = payload.get("kind", "text")
+    changed = False
+    if ent.get("kind", "text") != pkind:
+        ent["kind"] = pkind
+        changed = True
+        for k in ("long", "high", "code", "ops", "ops_key", "part1", "part2"):
+            ent.pop(k, None)
+    if pkind == "html":
+        for k in ("long", "high", "code"):
+            if ent.get(k) != payload.get(k):
+                ent[k] = payload.get(k)
+                changed = True
+        if changed:
+            ent["ops"] = None
+            ent["ops_key"] = None
+        _ensure_html_ops(ent)
+    else:
+        for k in ("part1", "part2"):
+            if ent.get(k) != payload.get(k):
+                ent[k] = payload.get(k)
+                changed = True
+    return changed
+
+
 def _tick_loop_when(w, now_dt):
     """处理一个 loop when(插件的或内置媒体);返回当前长条是否需要重绘。"""
-    global bar_px_w, scene
+    global bar_px_w, bar_px_h, bar_r_px, scene
     if w.get("media"):
         live = media.state() == "playing"
     else:
@@ -2203,7 +3629,7 @@ def _tick_loop_when(w, now_dt):
         step_queue[:] = [it for it in step_queue if it.get("loop") is not w]
         return False
     try:
-        p1, p2 = _loop_bar_text(w, now_dt)
+        payload = _loop_bar_payload(w, now_dt)
     except Exception:
         return False
     if ent is None:
@@ -2212,17 +3638,18 @@ def _tick_loop_when(w, now_dt):
                 ent = it
                 break
     if ent is None:
-        step_queue.append({"loop": w, "part1": p1, "part2": p2,
-                           "time": None, "live": True})
+        item = {"loop": w, "time": None, "live": True}
+        item.update(payload)
+        if item.get("kind") == "html":
+            _ensure_html_ops(item)
+        step_queue.append(item)
         return False
-    if ent["part1"] != p1 or ent["part2"] != p2:
-        ent["part1"] = p1
-        ent["part2"] = p2
+    if _payload_apply(ent, payload):
         if ent is bar_cur:
-            bar_px_w = _bar_width_for(p1, p2)
-            if state == "bar_show":
+            geom_changed = _sync_cur_bar_geom(ent)
+            if geom_changed and state == "bar_show":
                 scene = ((scr_w - bar_px_w) // 2, margin_px, bar_px_w,
-                         bar_h_px, bar_h_px // 2, "bar", 1.0)
+                         bar_px_h, bar_r_px, "bar", 1.0)
             return True
     return False
 
@@ -2266,10 +3693,10 @@ def _tick_gh2fa(now_dt):
     if ent["part1"] != p1 or ent["part2"] != p2:
         ent["part1"], ent["part2"] = p1, p2
         if ent is bar_cur:
-            bar_px_w = _bar_width_for(p1, p2)
+            _sync_cur_bar_geom(ent)
             if state == "bar_show":
                 scene = ((scr_w - bar_px_w) // 2, margin_px, bar_px_w,
-                         bar_h_px, bar_h_px // 2, "bar", 1.0)
+                         bar_px_h, bar_r_px, "bar", 1.0)
         return True
     return False
 
@@ -2293,14 +3720,17 @@ def tick_plugins(now_dt):
                 continue
             for st in w["steps"]:
                 try:
-                    p1 = _fmt_val(_eval_expr(st["part1"], now_dt))
-                    p2 = _fmt_val(_eval_expr(st["part2"], now_dt))
+                    payload = _eval_step_payload(st, now_dt)
                     dur = float(_eval_expr(st["time"], now_dt))
                 except Exception:
                     continue
                 if len(step_queue) < 10:
-                    step_queue.append({"part1": p1, "part2": p2,
-                                       "time": min(60.0, max(0.5, dur))})
+                    item = {"time": min(60.0, max(0.5, dur))}
+                    item.update(payload)
+                    if item.get("kind") == "html":
+                        item["src_step"] = st
+                        _ensure_html_ops(item)
+                    step_queue.append(item)
     if _tick_loop_when(MEDIA_WHEN, now_dt):
         changed = True
     return changed
@@ -2316,7 +3746,7 @@ def tick_live_bar(now_dt):
 
 def _tick_live_bar(now_dt):
     """含 {stopwatch_*} 或内置媒体的长条需要更快刷新,约每 30ms 重新求值一次。"""
-    global bar_px_w, scene
+    global bar_px_w, bar_px_h, bar_r_px, scene
     ent = bar_cur
     if ent is None or ent.get("loop") is None:
         return False
@@ -2331,16 +3761,15 @@ def _tick_live_bar(now_dt):
     if not w.get("media") and not w.get("uses_stopwatch"):
         return False
     try:
-        p1, p2 = _loop_bar_text(w, now_dt)
+        payload = _loop_bar_payload(w, now_dt)
     except Exception:
         return False
-    if ent["part1"] == p1 and ent["part2"] == p2:
+    if not _payload_apply(ent, payload):
         return False
-    ent["part1"], ent["part2"] = p1, p2
-    if state == "bar_show":
-        bar_px_w = _bar_width_for(p1, p2)
+    geom_changed = _sync_cur_bar_geom(ent)
+    if geom_changed and state == "bar_show":
         scene = ((scr_w - bar_px_w) // 2, margin_px, bar_px_w,
-                 bar_h_px, bar_h_px // 2, "bar", 1.0)
+                 bar_px_h, bar_r_px, "bar", 1.0)
     return True
 
 
@@ -2449,16 +3878,17 @@ def init_gdiplus():
             fmt_right = fmt
 
 
-def get_font(px):
-    fnt = _font_cache.get(px)
+def get_font(px, style=0):
+    key = (px, style)
+    fnt = _font_cache.get(key)
     if fnt is None:
         fnt = ctypes.c_void_p()
-        gdiplus.GdipCreateFont(font_family, float(px), 0, 2, ctypes.byref(fnt))
-        _font_cache[px] = fnt
+        gdiplus.GdipCreateFont(font_family, float(px), style, 2, ctypes.byref(fnt))
+        _font_cache[key] = fnt
     return fnt
 
 
-def measure_text_px(text, px):
+def measure_text_px(text, px, style=0):
     global _measure_g, _measure_dc
     text = text or " "
     if _measure_g is None:
@@ -2468,18 +3898,18 @@ def measure_text_px(text, px):
         _measure_g = g
     layout = RECTF(0.0, 0.0, 4096.0, 200.0)
     out = RECTF()
-    rc = gdiplus.GdipMeasureString(_measure_g, text, -1, get_font(px),
+    rc = gdiplus.GdipMeasureString(_measure_g, text, -1, get_font(px, style),
                                    ctypes.byref(layout), fmt_left,
                                    ctypes.byref(out), None, None)
     return out.w if rc == 0 else len(text) * px * 0.62
 
 
-def draw_text(g, text, x, y, w, h, px, argb, align=0):
+def draw_text(g, text, x, y, w, h, px, argb, align=0, style=0):
     fmt = fmt_left if align == 0 else (fmt_center if align == 1 else fmt_right)
     brush = ctypes.c_void_p()
     gdiplus.GdipCreateSolidFill(argb, ctypes.byref(brush))
     rect = RECTF(float(x), float(y), float(w), float(h))
-    gdiplus.GdipDrawString(g, text, -1, get_font(max(1, px)), ctypes.byref(rect), fmt, brush)
+    gdiplus.GdipDrawString(g, text, -1, get_font(max(1, px), style), ctypes.byref(rect), fmt, brush)
     gdiplus.GdipDeleteBrush(brush)
 
 
@@ -2935,8 +4365,40 @@ def draw_seed_content(g, ox, oy, ca):
     draw_text(g, "确定", ox + gx, oy + gy, gw, gh, R(13), _c(0xFF * ca, 0xFFFFFF), 1)
 
 
+def _draw_html_card(g, ox, oy, w, h, ca):
+    ops = _ensure_html_ops(bar_cur)
+    card_w, _card_h, _r = _html_card_size(bar_cur.get("long", 240), bar_cur.get("high", 120))
+    dx = ox + round((w - card_w) / 2.0)
+    dy = oy
+    for op in ops:
+        if op[0] == "t":
+            _k, x, y, line_h, text, px, style, tw, alpha = op
+            if not text:
+                continue
+            a = int(round(alpha * ca))
+            if a <= 0:
+                continue
+            draw_text(g, text, dx + x, dy + y, tw + 2, line_h, px,
+                      _c(a, 0xFFFFFF), 0, style)
+        elif op[0] == "b":
+            _k, x, y, bw, bh, br, lw, alpha = op
+            a = int(round(alpha * ca))
+            if a <= 0:
+                continue
+            stroke_round_rect(g, dx + x, dy + y, bw, bh, br, _c(a, 0xFFFFFF), lw)
+        elif op[0] == "l":
+            _k, x, y, lw_px, lh_px, alpha = op
+            a = int(round(alpha * ca))
+            if a <= 0:
+                continue
+            fill_rect(g, dx + x, dy + y, lw_px, lh_px, _c(a, 0xFFFFFF))
+
+
 def draw_bar_content(g, ox, oy, w, h, ca):
     if not bar_cur:
+        return
+    if bar_cur.get("kind") == "html":
+        _draw_html_card(g, ox, oy, w, h, ca)
         return
     f = dpi_f
     px = max(1, round(15 * f))
@@ -3142,8 +4604,8 @@ def show_error(title, msg):
 
 def add_custom_plugin():
     src = ask_multiline("自定义插件 (Dysland)",
-                        "语法: launguage [dysland] / name / when [条件] { step1 {...} } / "
-                        "loop when [条件] { step1 {...} }",
+                        "语法: launguage [dysland] / name / when [条件] { step1 或 step2 {...} } / "
+                        "loop when [条件] { step1 或 step2 {...} } / 顶层 step2 { long high code {...} }(HTML 标准见 STD.MD)",
                         SAMPLE_PLUGIN)
     if src is None:
         return False
@@ -3237,20 +4699,27 @@ def _bar_pending_ok():
 
 
 def start_bar(now):
-    global state, anim_t0, bar_cur, bar_px_w
+    global state, anim_t0, bar_cur, bar_px_w, bar_px_h, bar_r_px
     while step_queue:
         item = step_queue.pop(0)
         if item.get("loop"):
             if not item.get("live", True):
                 continue
             try:
-                p1, p2 = _loop_bar_text(item["loop"], datetime.datetime.now())
+                payload = _loop_bar_payload(item["loop"], datetime.datetime.now())
             except Exception:
                 continue
-            item["part1"] = p1
-            item["part2"] = p2
+            _payload_apply(item, payload)
+        elif item.get("src_step") is not None:
+            try:
+                payload = _eval_step_payload(item["src_step"], datetime.datetime.now())
+            except Exception:
+                continue
+            _payload_apply(item, payload)
+        if item.get("kind") == "html":
+            _ensure_html_ops(item)
         bar_cur = item
-        bar_px_w = _bar_width_for(bar_cur["part1"], bar_cur["part2"])
+        _sync_cur_bar_geom(bar_cur)
         state = "bar_open"
         anim_t0 = now
         return True
@@ -3260,7 +4729,7 @@ def start_bar(now):
 def update_scene(now, dt):
     global state, scene, anim_t0, fall_y, fall_v, bar_hold_t0
     global hover_t0, hover_x0, hover_y0, grow_from, close_from
-    global bar_cur, bar_px_w, bar_pending, bar_pending_left
+    global bar_cur, bar_px_w, bar_px_h, bar_r_px, bar_pending, bar_pending_left
     global seed_blink, after_dot
     global set_h_px, set_off_x, set_off_y
     global info_h_px, info_h_target
@@ -3274,8 +4743,8 @@ def update_scene(now, dt):
             p = min(1.0, (now - anim_t0) / T(BAR_OPEN_DUR))
             e = ease_out_cubic(p)
             w = dot_px + (bw - dot_px) * e
-            h = dot_px + (bar_h_px - dot_px) * e
-            r = dot_px / 2 + (bar_h_px / 2 - dot_px / 2) * e
+            h = dot_px + (bar_px_h - dot_px) * e
+            r = dot_px / 2 + (bar_r_px - dot_px / 2) * e
             ca = clamp01((e - 0.45) / 0.55)
             scene = ((scr_w - round(w)) // 2, margin_px, round(w), round(h),
                      round(min(r, w / 2, h / 2)), "bar", ca)
@@ -3293,13 +4762,13 @@ def update_scene(now, dt):
                 state = "bar_close"
                 anim_t0 = now
                 return True
-            scene = ((scr_w - bw) // 2, margin_px, bw, bar_h_px, bar_h_px // 2, "bar", 1.0)
+            scene = ((scr_w - bw) // 2, margin_px, bw, bar_px_h, bar_r_px, "bar", 1.0)
             return False
         p = min(1.0, (now - anim_t0) / T(BAR_CLOSE_DUR))
         e = ease_in_out_cubic(p)
         w = bw + (dot_px - bw) * e
-        h = bar_h_px + (dot_px - bar_h_px) * e
-        r = bar_h_px / 2 + (dot_px / 2 - bar_h_px / 2) * e
+        h = bar_px_h + (dot_px - bar_px_h) * e
+        r = bar_r_px + (dot_px / 2 - bar_r_px) * e
         ca = 1.0 - clamp01(e / 0.5)
         if p >= 1.0:
             state = "dot"
@@ -3314,9 +4783,11 @@ def update_scene(now, dt):
         p = min(1.0, (now - anim_t0) / T(BAR_NORM_DUR))
         e = ease_in_out_cubic(p)
         w = bar_px_w + (bar_w_px - bar_px_w) * e
+        h = bar_px_h + (bar_h_px - bar_px_h) * e
+        r = bar_r_px + (bar_h_px // 2 - bar_r_px) * e
         ca = 1.0 - clamp01(p / 0.7)
-        scene = ((scr_w - round(w)) // 2, margin_px, round(w), bar_h_px,
-                 bar_h_px // 2, "bar", ca)
+        scene = ((scr_w - round(w)) // 2, margin_px, round(w), round(h),
+                 round(min(r, w / 2, h / 2)), "bar", ca)
         if p >= 1.0:
             state = "bar_pull"
             anim_t0 = now
@@ -3349,16 +4820,19 @@ def update_scene(now, dt):
         return True
 
     if state == "bar_refit":
-        # 标准长条 -> 插件长条的规定长度,文字淡入,然后继续计时
-        target = _bar_width_for(bar_cur["part1"], bar_cur["part2"]) if bar_cur else bar_w_px
+        # 标准长条 -> 插件长条的规定长度/高度,内容淡入,然后继续计时
+        target_w, target_h, target_r = _bar_dims(bar_cur) if bar_cur \
+            else (bar_w_px, bar_h_px, bar_h_px // 2)
         p = min(1.0, (now - anim_t0) / T(BAR_REFIT_DUR))
         e = ease_in_out_cubic(p)
-        w = bar_w_px + (target - bar_w_px) * e
+        w = bar_w_px + (target_w - bar_w_px) * e
+        h = bar_h_px + (target_h - bar_h_px) * e
+        r = (bar_h_px // 2) + (target_r - bar_h_px // 2) * e
         ca = clamp01(p / 0.6)
-        scene = ((scr_w - round(w)) // 2, margin_px, round(w), bar_h_px,
-                 bar_h_px // 2, "bar", ca)
+        scene = ((scr_w - round(w)) // 2, margin_px, round(w), round(h),
+                 round(min(r, w / 2, h / 2)), "bar", ca)
         if p >= 1.0:
-            bar_px_w = target
+            bar_px_w, bar_px_h, bar_r_px = target_w, target_h, target_r
             if _bar_pending_ok():
                 bar_cur = bar_pending
                 bar_pending = None
